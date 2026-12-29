@@ -86,7 +86,11 @@ Two consequences worth stating:
   with explicit numbers and must not be renumbered. Inserting a
   parameter earlier within its own group shifts every later member of
   that group, which is the one move that breaks a controller mapping.
-  Appending to a *different* group is free.
+  Appending to a *different* group is free. `Seq = 8` was appended for
+  the step-synth instrument and is deliberately not in
+  `ParamGroup::ADDRESSABLE`: that array is the eight group buttons of a
+  per-track surface, and a device with a sequencer addresses its steps
+  by index instead.
 
 Relative control (CC 96/97) is part of the design rather than an
 afterthought: an endless encoder sends a delta, so message width stops
@@ -235,7 +239,8 @@ drumsynth/
 ├── mi-dsp/               vendored MI C++ + Rust FFI wrappers
 ├── devices/
 │   ├── drum/             existing engine crate
-│   └── mi-drum/          Mutable Instruments drum device
+│   ├── mi-drum/          Mutable Instruments drum device
+│   └── step-synth/       sequenced percussive monosynth (one table, no tracks)
 ├── render/               host binary with `--device` registry
 └── firmware/             one crate, one bin per device
 ```
@@ -526,7 +531,7 @@ depending on the digest at all.
 | Parameter surface | normalized 0..1 primary; human units derived internally |
 | Machine dispatch | enum, not trait objects |
 | Send FX | delay + reverb + Clouds; bench-gated; always advanced per block |
-| Sequencer | external (MIDI-driven); engine has p-lock/sound-lock hooks |
+| Sequencer | external (MIDI-driven) on the drum devices; internal to step-synth, which owns its steps, clock and effects in one device-wide parameter table |
 | Note-off | routed end to end; `Slot::release` is a no-op for one-shots |
 | Sin table | mandatory, `fast::sin_turns` |
 | Sample-accurate triggers | built via `TimedQueue` + `schedule_midi` |

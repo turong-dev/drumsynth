@@ -9,7 +9,7 @@ resolver = "2"
 # it out means `cargo test` at the root Just Works.
 #
 # Build it explicitly:  cd firmware && cargo build --release
-members = ["core", "devices/drum", "devices/mi-drum", "mi-dsp", "render"]
+members = ["core", "devices/drum", "devices/mi-drum", "devices/step-synth", "mi-dsp", "render"]
 exclude = ["firmware"]
 
 [workspace.package]
@@ -20,6 +20,7 @@ license = "MIT OR Apache-2.0"
 device-core = { path = "core" }
 drum-engine = { path = "devices/drum" }
 mi-drum-engine = { path = "devices/mi-drum" }
+step-synth-engine = { path = "devices/step-synth" }
 
 # Release profile for host rendering. The firmware crate has its own.
 [profile.release]

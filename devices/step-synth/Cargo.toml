@@ -1,0 +1,20 @@
+[package]
+name = "step-synth-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Step-sequenced percussive monosynth: a DFAM-shaped voice with an 8-step sequencer, clock and FX. no_std, no alloc, f32 only."
+
+[dependencies]
+# The only dependencies, and deliberately the same two every other device
+# carries: `libm` for the setup-rate transcendentals `core` does not have, and
+# `device-core` for the DSP primitives and the parameter/NRPN vocabulary.
+libm = "0.2"
+device-core = { path = "../../core" }
+
+[dev-dependencies]
+# Host-only, for tests. Never leaks into the target build.
+approx = "0.5"
+
+[features]
+default = []

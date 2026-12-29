@@ -36,6 +36,7 @@ mod measure;
 mod mermaid;
 mod render;
 mod shaper_probe;
+mod step_synth;
 mod verify;
 mod wav;
 
@@ -75,6 +76,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             write_wav(&output, &samples)?;
             let seconds = samples.len() as f32 / 2.0 / SAMPLE_RATE;
             println!("wrote {output} ({seconds:.2}s)");
+        }
+
+        Command::StepSynth {
+            output,
+            params,
+            list,
+        } => {
+            if list {
+                step_synth::print_table();
+                return Ok(());
+            }
+
+            // Overrides are applied to a scratch engine first, so a bad
+            // `--param` fails before anything is rendered rather than after.
+            let mut overrides = Vec::new();
+            let mut scratch = step_synth_engine::StepSynth::new();
+            for spec in &params {
+                step_synth::apply_param_arg(&mut scratch, spec)?;
+                let name = spec.split_once('=').map(|(n, _)| n).unwrap_or(spec);
+                let idx = step_synth::param_index(name)
+                    .expect("apply_param_arg already resolved this name");
+                overrides.push((idx, scratch.param(idx)));
+            }
+
+            let (samples, marks) = step_synth::render_demo(&overrides);
+            write_wav(&output, &samples)?;
+            println!(
+                "wrote {output} ({:.2}s)",
+                samples.len() as f32 / 2.0 / SAMPLE_RATE
+            );
+            for (at, what) in &marks {
+                println!("  {at:>5.1}s  {what}");
+            }
         }
 
         Command::MiDrum { output, stage } => {

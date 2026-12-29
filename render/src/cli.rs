@@ -22,6 +22,23 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 2)]
         bars: usize,
     },
+    /// Render the step-synth instrument's demo to a WAV file.
+    ///
+    /// Three passes over the voice — the factory patch, a held gate, and a
+    /// patch with the modulators opened up — with a printed timeline. Until
+    /// the sequencer exists this is how the instrument is auditioned.
+    StepSynth {
+        /// Output path.
+        #[arg(short, long, default_value = "step-synth.wav")]
+        output: String,
+        /// `NAME=VALUE` override applied before the demo. Repeatable.
+        #[arg(long = "param")]
+        params: Vec<String>,
+        /// Print the parameter table — flat index, `(group, index)` address,
+        /// name and default — and exit without rendering.
+        #[arg(long)]
+        list: bool,
+    },
     /// Render the mi-drum baseline to a WAV file.
     ///
     /// A fixed, deterministic pass over the mi-drum device, in two halves:

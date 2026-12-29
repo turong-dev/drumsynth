@@ -9,7 +9,8 @@ drumsynth/
 ├── core/                 `device-core` crate: DSP, track, params, MIDI parser
 ├── devices/
 │   ├── drum/             `drum-engine` crate: Rust drum machines
-│   └── mi-drum/          `mi-drum-engine` crate: Peaks + Plaits MI device
+│   ├── mi-drum/          `mi-drum-engine` crate: Peaks + Plaits MI device
+│   └── step-synth/       `step-synth-engine` crate: sequenced monosynth
 ├── mi-dsp/               vendored Mutable Instruments C++ + FFI wrappers
 ├── render/               host binary: WAV render, sweeps, device registry
 ├── firmware/             Teensy 4.1 firmware (excluded from workspace)

@@ -213,6 +213,15 @@ pub enum ParamGroup {
     Env = 6,
     /// Reserved for the mod matrix. Not part of this work.
     Matrix = 7,
+    /// A step sequencer's per-step parameters: pitch, gate, offset, velocity
+    /// and the per-step flags.
+    ///
+    /// Appended for the step-synth instrument, whose sequencer is part of the
+    /// device rather than an external MIDI source. It is deliberately *not* in
+    /// [`ADDRESSABLE`](Self::ADDRESSABLE): that array is the eight group
+    /// buttons of the per-track control surface, and a device with a sequencer
+    /// addresses its steps by index rather than paging to them.
+    Seq = 8,
     /// Channel-independent: master gain, FX bus. Not addressable per track.
     Global = 127,
     /// A [`resv`] row. Never matches a [`ParamId`], so a reserved slot cannot
@@ -241,6 +250,7 @@ impl ParamGroup {
             5 => Some(ParamGroup::Lfo),
             6 => Some(ParamGroup::Env),
             7 => Some(ParamGroup::Matrix),
+            8 => Some(ParamGroup::Seq),
             127 => Some(ParamGroup::Global),
             _ => None,
         }
@@ -260,6 +270,7 @@ impl ParamGroup {
             ParamGroup::Lfo => "LFO",
             ParamGroup::Env => "ENV",
             ParamGroup::Matrix => "MATRIX",
+            ParamGroup::Seq => "SEQ",
             ParamGroup::Global => "GLOBAL",
             ParamGroup::Reserved => "RESV",
         }
@@ -657,6 +668,7 @@ mod tests {
         assert_eq!(ParamGroup::Lfo as u8, 5);
         assert_eq!(ParamGroup::Env as u8, 6);
         assert_eq!(ParamGroup::Matrix as u8, 7);
+        assert_eq!(ParamGroup::Seq as u8, 8);
         assert_eq!(ParamGroup::Global as u8, 127);
         assert_eq!(ParamGroup::Reserved as u8, 255);
     }
@@ -666,10 +678,11 @@ mod tests {
         assert_eq!(ParamGroup::from_u8(0), Some(ParamGroup::Track));
         assert_eq!(ParamGroup::from_u8(3), Some(ParamGroup::Shaper));
         assert_eq!(ParamGroup::from_u8(7), Some(ParamGroup::Matrix));
+        assert_eq!(ParamGroup::from_u8(8), Some(ParamGroup::Seq));
         assert_eq!(ParamGroup::from_u8(127), Some(ParamGroup::Global));
-        // Between Matrix and Global, and anything above Global but below
+        // Between Seq and Global, and anything above Global but below
         // Reserved, is a group this build has no identifier for.
-        assert_eq!(ParamGroup::from_u8(8), None);
+        assert_eq!(ParamGroup::from_u8(9), None);
         assert_eq!(ParamGroup::from_u8(126), None);
         assert_eq!(ParamGroup::from_u8(128), None);
         assert_eq!(

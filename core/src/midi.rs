@@ -220,7 +220,13 @@ fn resolve_track_param<E: DeviceEngine<N>, const N: usize>(
 ///
 /// Continuous and bipolar rows divide by [`NRPN_MAX`] and keep every one of
 /// the 16,384 steps, which is the whole point of the 14-bit address.
-fn nrpn_value(info: &ParamInfo, raw: u16) -> f32 {
+///
+/// Public because a device that owns its parameter table — rather than
+/// routing through [`DeviceEngine`]'s tracks — still has to normalise an
+/// incoming value exactly the way [`apply_nrpn`] does, and two copies of
+/// this arithmetic is one more place for a device to disagree with the
+/// others about what an address means.
+pub fn nrpn_value(info: &ParamInfo, raw: u16) -> f32 {
     match info.kind {
         ParamKind::Discrete { count } if count > 1 => {
             let steps = (count - 1) as u32;
@@ -1320,8 +1326,15 @@ mod tests {
         );
         assert_eq!(
             nrpn_id(8, 0),
+            Some(ParamId {
+                group: ParamGroup::Seq,
+                index: 0
+            })
+        );
+        assert_eq!(
+            nrpn_id(9, 0),
             None,
-            "no identifier for group 8 in this build"
+            "no identifier for group 9 in this build"
         );
         assert_eq!(
             nrpn_id(255, 0),

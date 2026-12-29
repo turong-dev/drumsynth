@@ -11,6 +11,7 @@ description = "Host-side renderer. Auditions the engine without any hardware."
 # and the renderer turns on — same disposition as `debug-params`.
 drum-engine = { workspace = true, features = ["debug-params", "topology"] }
 mi-drum-engine = { workspace = true, features = ["topology"] }
+step-synth-engine = { workspace = true }
 device-core = { workspace = true, features = ["topology"] }
 hound = "3.5"
 clap = { version = "4", features = ["derive"] }
