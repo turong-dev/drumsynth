@@ -37,6 +37,7 @@ pub fn run(
     hex: bool,
     realtime: bool,
     daw: bool,
+    pickup_test: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mut midi_in = MidiInput::new("Drumkit MIDI Monitor")?;
     midi_in.ignore(Ignore::None);
@@ -111,8 +112,8 @@ pub fn run(
     // Hold the output connection for the whole session: dropping it would
     // close the port and the device would keep whatever mode it was left
     // in. `_daw_out` is also what takes it back out of DAW mode at the end.
-    let mut daw_out = if daw {
-        Some(enter_daw_mode(port.as_deref())?)
+    let mut daw_out = if daw || pickup_test {
+        Some(enter_daw_mode(port.as_deref(), pickup_test)?)
     } else {
         None
     };
@@ -150,12 +151,31 @@ pub fn run(
     Ok(())
 }
 
+/// Where the pickup test tells the device each fader is, one per fader.
+///
+/// Two distinctive values rather than a constant, so a fader that goes
+/// silent at the wrong place is distinguishable from one that goes silent
+/// at the right place: fader 1 is held at 32 and fader 2 at 96, so moving
+/// either from the bottom should produce nothing until it reaches its own
+/// number.
+const PICKUP_TEST_POSITIONS: [u8; 8] = [32, 96, 64, 64, 64, 64, 64, 64];
+
 /// Put a Launch Control XL 3 into DAW mode with everything #13 needs
 /// reporting, and return the connection so the caller can undo it.
 ///
 /// The order matters: DAW mode first, because the relative-row and touch
 /// feature controls are only fully listening once it is on.
-fn enter_daw_mode(port: Option<&str>) -> Result<midir::MidiOutputConnection, Box<dyn Error>> {
+///
+/// With `pickup_test` set, fader pickup is turned *on* and the device is
+/// told where the faders are — the one question `docs/launch-control-xl3.md`
+/// leaves open, because pickup is unusable without it and the reference
+/// describes position feedback only for encoders. Without it, pickup is off,
+/// which is what a monitor wants: pickup suppresses exactly the output a
+/// monitor exists to show.
+fn enter_daw_mode(
+    port: Option<&str>,
+    pickup_test: bool,
+) -> Result<midir::MidiOutputConnection, Box<dyn Error>> {
     let mut out = driver::open_output_port(port)?;
     out.send(&wire::daw_mode(true))?;
     out.send(&wire::feature(wire::FEAT_MODE, wire::MODE_DAW_CONTROL))?;
@@ -167,6 +187,27 @@ fn enter_daw_mode(port: Option<&str>) -> Result<midir::MidiOutputConnection, Box
         out.send(&wire::feature(row, 0x7F))?;
     }
     out.send(&wire::feature(wire::FEAT_TOUCH, 0x7F))?;
+
+    if pickup_test {
+        out.send(&wire::feature(wire::FEAT_FADER_PICKUP, 0x7F))?;
+        for (i, value) in PICKUP_TEST_POSITIONS.iter().enumerate() {
+            out.send(&wire::cc(
+                wire::CH_ANALOGUE,
+                wire::FADER_FIRST + i as u8,
+                *value,
+            ))?;
+        }
+        println!("DAW mode on: relative rows, touch events, fader pickup ON");
+        println!(
+            "told the device: fader 1 = {}, fader 2 = {}, faders 3-8 = {}",
+            PICKUP_TEST_POSITIONS[0], PICKUP_TEST_POSITIONS[1], PICKUP_TEST_POSITIONS[2]
+        );
+        println!("a fader that stays silent until it crosses its own number means");
+        println!("position feedback works, and pickup is usable.");
+        println!("a fader that reports from the bottom means it does not.");
+        return Ok(out);
+    }
+
     // Pickup is turned *off* here, deliberately. It suppresses fader
     // output until the fader crosses the value the device holds, which is
     // exactly the output a monitor exists to show — leaving it on would

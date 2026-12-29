@@ -367,6 +367,21 @@ pub(crate) enum Command {
         /// exit. Pair it with `--hex`.
         #[arg(long)]
         daw: bool,
+        /// Turn fader pickup **on**, tell the device where the faders are,
+        /// then monitor.
+        ///
+        /// The open question in `docs/launch-control-xl3.md`: the reference
+        /// describes position feedback for encoders and says nothing about
+        /// faders, so pickup — which keeps a fader silent until it crosses
+        /// the value the device holds — has never been usable. This sends
+        /// fader positions (`BFh <5..12> <value>`) and watches whether a
+        /// fader goes quiet until it reaches the number that was sent.
+        ///
+        /// Implies `--daw`. Fader 1 is held at 32 and fader 2 at 96, so
+        /// moving either from the bottom should produce nothing until it
+        /// reaches its own number.
+        #[arg(long)]
+        pickup_test: bool,
     },
 
     /// Find out what actually drives the Launch Control XL 3's OLED.

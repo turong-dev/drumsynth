@@ -83,9 +83,14 @@ pub const GROUP_BUTTON_FIRST: u8 = 45;
 pub const BTN_PAGE_UP: u8 = 106;
 /// Page ▼.
 pub const BTN_PAGE_DOWN: u8 = 107;
-/// Track ◀.
-pub const BTN_TRACK_LEFT: u8 = 101;
-/// Track ▶.
+/// Track ◀ ("Settings" left).
+///
+/// Measured on hardware, not read off the diagram: pressing ◀ alone sends
+/// CC 103 and pressing ▶ alone sends CC 102, and nothing ever arrives on
+/// 101. The reference's diagram appears to number the pair 101/102, which
+/// is both shifted and reversed against what the device sends.
+pub const BTN_TRACK_LEFT: u8 = 103;
+/// Track ▶ ("Settings" right). See [`BTN_TRACK_LEFT`].
 pub const BTN_TRACK_RIGHT: u8 = 102;
 /// Play ▶.
 pub const BTN_PLAY: u8 = 116;
@@ -380,6 +385,11 @@ impl Control {
 
     /// The control an absolute index names, or `None` if the index is not a
     /// fader or an encoder.
+    ///
+    /// Absolute only. LED and display messages address a control this way
+    /// even when its encoder is in relative mode — but a *touch* message
+    /// does not, which is what [`from_touch_index`](Self::from_touch_index)
+    /// is for.
     pub const fn from_index(index: u8) -> Option<Control> {
         if index >= FADER_FIRST && index < FADER_FIRST + COLUMNS as u8 {
             return Some(Control::Fader {
@@ -388,6 +398,33 @@ impl Control {
         }
         if index >= ENCODER_FIRST && index < ENCODER_FIRST + ENCODERS as u8 {
             let n = index - ENCODER_FIRST;
+            return Some(Control::Encoder {
+                row: n / COLUMNS as u8,
+                column: n % COLUMNS as u8,
+            });
+        }
+        None
+    }
+
+    /// The control a touch message names.
+    ///
+    /// The reference says touch reports "the control's absolute index", and
+    /// for faders it does. For an encoder in relative mode it does not: the
+    /// capture shows touch on CC 77 and 81 — the same relative CC the
+    /// encoder's turns arrive on, i.e. absolute + 64. Decoding touch
+    /// against the absolute index alone therefore dropped every encoder
+    /// touch the device sent, which is why anchoring a turn in progress
+    /// never actually engaged.
+    ///
+    /// Both forms are accepted: a device whose rows are in absolute mode
+    /// still reports 13..=36.
+    pub const fn from_touch_index(index: u8) -> Option<Control> {
+        if let Some(control) = Control::from_index(index) {
+            return Some(control);
+        }
+        let relative_first = ENCODER_FIRST + RELATIVE_CC_OFFSET;
+        if index >= relative_first && index < relative_first + ENCODERS as u8 {
+            let n = index - relative_first;
             return Some(Control::Encoder {
                 row: n / COLUMNS as u8,
                 column: n % COLUMNS as u8,
@@ -408,6 +445,14 @@ pub enum Button {
     PageUp,
     /// Page ▼.
     PageDown,
+    /// Track ◀ ("Settings" left).
+    TrackLeft,
+    /// Track ▶ ("Settings" right).
+    TrackRight,
+    /// Play ▶.
+    Play,
+    /// Record ●.
+    Record,
 }
 
 /// One decoded message from the controller.
@@ -534,7 +579,7 @@ pub fn decode(status: u8, d1: u8, d2: u8) -> Option<Incoming> {
             FEAT_MODE => Some(Incoming::Mode(d2)),
             _ => None,
         },
-        CH_TOUCH => Control::from_index(d1).map(|control| Incoming::Touch {
+        CH_TOUCH => Control::from_touch_index(d1).map(|control| Incoming::Touch {
             control,
             touched: d2 >= 64,
         }),
@@ -580,6 +625,14 @@ fn decode_button(cc: u8, value: u8) -> Option<Incoming> {
         Button::PageUp
     } else if cc == BTN_PAGE_DOWN {
         Button::PageDown
+    } else if cc == BTN_TRACK_LEFT {
+        Button::TrackLeft
+    } else if cc == BTN_TRACK_RIGHT {
+        Button::TrackRight
+    } else if cc == BTN_PLAY {
+        Button::Play
+    } else if cc == BTN_RECORD {
+        Button::Record
     } else {
         return None;
     };
@@ -738,7 +791,8 @@ mod tests {
     }
 
     #[test]
-    fn decodes_touch_against_the_absolute_index() {
+    fn decodes_touch_against_either_encoder_index() {
+        // Faders report their own index, which is absolute either way.
         assert_eq!(
             decode(0xB0 | CH_TOUCH, 5, 127),
             Some(Incoming::Touch {
@@ -746,11 +800,70 @@ mod tests {
                 touched: true
             })
         );
+        // An encoder in absolute mode reports its absolute index.
         assert_eq!(
             decode(0xB0 | CH_TOUCH, 36, 0),
             Some(Incoming::Touch {
                 control: Control::Encoder { row: 2, column: 7 },
                 touched: false
+            })
+        );
+        // An encoder in relative mode — which is how the driver runs them —
+        // reports absolute + 64. Measured: touch on 77 and 81.
+        assert_eq!(
+            decode(0xB0 | CH_TOUCH, 77, 127),
+            Some(Incoming::Touch {
+                control: Control::Encoder { row: 0, column: 0 },
+                touched: true
+            })
+        );
+        assert_eq!(
+            decode(0xB0 | CH_TOUCH, 100, 0),
+            Some(Incoming::Touch {
+                control: Control::Encoder { row: 2, column: 7 },
+                touched: false
+            })
+        );
+        // And an index that is neither is still not a control.
+        assert_eq!(decode(0xB0 | CH_TOUCH, 60, 127), None);
+    }
+
+    #[test]
+    fn the_track_arrows_are_103_and_102() {
+        // Measured by pressing each alone: ◀ sends 103, ▶ sends 102, and
+        // nothing ever arrives on 101 — which is what the reference's
+        // diagram led us to expect.
+        assert_eq!(
+            decode(0xB0 | CH_BUTTONS, BTN_TRACK_LEFT, 127),
+            Some(Incoming::Button {
+                button: Button::TrackLeft,
+                down: true
+            })
+        );
+        assert_eq!(
+            decode(0xB0 | CH_BUTTONS, BTN_TRACK_RIGHT, 0),
+            Some(Incoming::Button {
+                button: Button::TrackRight,
+                down: false
+            })
+        );
+        assert_eq!(decode(0xB0 | CH_BUTTONS, 101, 127), None);
+    }
+
+    #[test]
+    fn transport_buttons_decode() {
+        assert_eq!(
+            decode(0xB0 | CH_BUTTONS, BTN_PLAY, 127),
+            Some(Incoming::Button {
+                button: Button::Play,
+                down: true
+            })
+        );
+        assert_eq!(
+            decode(0xB0 | CH_BUTTONS, BTN_RECORD, 0),
+            Some(Incoming::Button {
+                button: Button::Record,
+                down: false
             })
         );
     }

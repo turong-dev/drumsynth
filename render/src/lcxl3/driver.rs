@@ -573,6 +573,15 @@ fn to_input(msg: Incoming) -> Option<Input> {
                 wire::Button::Group(c) => Button::Group(c),
                 wire::Button::PageUp => Button::PageUp,
                 wire::Button::PageDown => Button::PageDown,
+                // Decoded, and deliberately unused: the per-track surface has
+                // no transport or page-arrow behaviour, and the step-synth
+                // panel that does is not built yet. Dropping them here rather
+                // than in `wire` keeps the trace honest — the message is
+                // recognised, and the surface is what declined it.
+                wire::Button::TrackLeft
+                | wire::Button::TrackRight
+                | wire::Button::Play
+                | wire::Button::Record => return None,
             },
             down,
         },

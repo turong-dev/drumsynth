@@ -484,7 +484,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             hex,
             realtime,
             daw,
-        } => monitor::run(&port, channel, list, hex, realtime, daw)?,
+            pickup_test,
+        } => monitor::run(&port, channel, list, hex, realtime, daw, pickup_test)?,
 
         #[cfg(feature = "live")]
         Command::ScreenProbe { port } => lcxl3::probe::run(&port)?,
