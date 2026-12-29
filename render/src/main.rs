@@ -876,7 +876,15 @@ mod drum_demo_baseline {
     ///
     /// If a change is intentional, re-pin the constant (and regenerate
     /// `out.baseline.wav`); do not silently move it.
-    const DEMO_DIGEST: u64 = 0xadf9_b726_5e5f_d35c;
+    ///
+    /// Re-pinned for the sine-LFO fix in `core::dsp::lfo`: the sine wave
+    /// returned `sin_turns(p) * 2.0`, so a sine LFO modulated twice as deep
+    /// as every other wave and twice as deep as `LfoWave::Sine` documents.
+    /// The demo kit runs a sine LFO at depth 0.5 on the snare's filter
+    /// cutoff, so its sweep is now half as wide — which is the documented
+    /// depth, not a regression. The mi-drum baseline did not move: its LFOs
+    /// are triangles.
+    const DEMO_DIGEST: u64 = 0x79aa_f72a_9c08_2951;
 
     #[test]
     fn demo_render_is_unchanged() {

@@ -283,7 +283,7 @@ impl Lfo {
                 let t = if p < 0.5 { p * 2.0 } else { 2.0 - p * 2.0 };
                 t * 2.0 - 1.0
             }
-            LfoWave::Sine => crate::dsp::fast::sin_turns(p) * 2.0,
+            LfoWave::Sine => crate::dsp::fast::sin_turns(p),
             LfoWave::Square => {
                 if p < 0.5 {
                     1.0
@@ -393,6 +393,33 @@ mod tests {
                 "triangle escaped: {}",
                 lfo.value()
             );
+        }
+    }
+
+    #[test]
+    fn every_bipolar_wave_stays_within_unity() {
+        // The regression guard for the sine wave, which returned
+        // `sin_turns(p) * 2.0` — twice the amplitude of every other wave and
+        // twice what `LfoWave::Sine` documents — from the first commit until
+        // it was fixed. The drum device's LFOs default to `Sine`, so that
+        // doubled the modulation depth of every default patch on it.
+        for wave in [
+            LfoWave::Sine,
+            LfoWave::Triangle,
+            LfoWave::Square,
+            LfoWave::Saw,
+            LfoWave::Ramp,
+        ] {
+            let mut lfo = Lfo::new();
+            lfo.set_params(10.0, wave, LfoMode::Free, 1.0, ModDest::None, 0.0);
+            for _ in 0..1000 {
+                lfo.tick_block();
+                assert!(
+                    lfo.value().abs() <= 1.0 + 1e-6,
+                    "{wave:?} escaped unity: {}",
+                    lfo.value()
+                );
+            }
         }
     }
 
