@@ -32,7 +32,9 @@
 //! firmware's main loop relocated to macOS — with the surface attached.
 
 pub mod driver;
+pub mod panel;
 pub mod probe;
+pub mod step_panel;
 pub mod surface;
 pub mod wire;
 

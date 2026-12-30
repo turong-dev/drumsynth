@@ -31,6 +31,7 @@ use device_core::topology::Topology;
 use drum_engine::machines::{MachineId, ParamGroup, ParamKind, NUM_PARAMS as DRUM_PARAMS};
 use drum_engine::DeviceModel;
 use mi_drum_engine::{MiMachineId, NUM_PARAMS as MI_PARAMS};
+use step_synth_engine::{default_params as step_default_params, NUM_PARAMS as STEP_PARAMS, PARAMS as STEP_PARAM_TABLE};
 
 use crate::mermaid;
 
@@ -87,6 +88,70 @@ impl CheatDevice<MI_PARAMS> for MiMachineId {
     }
 
     const TITLE: &'static str = "MI-Drum Param Cheat-Sheet";
+}
+
+/// A single "machine" standing in for the whole step-synth instrument, whose
+/// one parameter table has no per-machine variation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepSynthId;
+
+impl device_core::slot::SlotId<STEP_PARAMS> for StepSynthId {
+    fn index(self) -> usize {
+        0
+    }
+
+    fn from_index(i: usize) -> Option<Self> {
+        if i == 0 {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+
+    fn count() -> usize {
+        1
+    }
+
+    fn default_params(self) -> [f32; STEP_PARAMS] {
+        step_default_params()
+    }
+}
+
+impl device_core::slot::DeviceModel<STEP_PARAMS> for StepSynthId {
+    fn param_table(self) -> &'static [device_core::params::ParamInfo; STEP_PARAMS] {
+        &STEP_PARAM_TABLE
+    }
+
+    fn param_route(self, _idx: usize) -> device_core::params::ParamRoute {
+        device_core::params::ParamRoute::Slot
+    }
+
+    fn label(self) -> &'static str {
+        "Step Synth"
+    }
+}
+
+static STEP_SYNTH_TOPOLOGY: Topology = Topology {
+    summary: "",
+    nodes: &[],
+    edges: &[],
+    mod_routes: &[],
+};
+
+impl CheatDevice<STEP_PARAMS> for StepSynthId {
+    fn short_name(self) -> &'static str {
+        "step-synth"
+    }
+
+    fn topology(self) -> &'static Topology {
+        &STEP_SYNTH_TOPOLOGY
+    }
+
+    fn strip_topology() -> &'static Topology {
+        &STEP_SYNTH_TOPOLOGY
+    }
+
+    const TITLE: &'static str = "Step-Synth Param Cheat-Sheet";
 }
 
 /// One row in the cheat-sheet table.
@@ -235,8 +300,9 @@ pub(crate) fn generate_cheatsheet(device: &str, format: &str) -> Result<String, 
     match device {
         "drum" => Ok(generate::<MachineId, DRUM_PARAMS>(format)),
         "mi-drum" => Ok(generate::<MiMachineId, MI_PARAMS>(format)),
+        "step-synth" => Ok(generate::<StepSynthId, STEP_PARAMS>(format)),
         other => Err(format!(
-            "unknown device '{other}'. available: drum, mi-drum"
+            "unknown device '{other}'. available: drum, mi-drum, step-synth"
         )),
     }
 }
