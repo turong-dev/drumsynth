@@ -511,6 +511,70 @@ clean or has held something else — and
 `every_catalogued_engine_makes_sound` still catches a silent engine without
 depending on the digest at all.
 
+## step-synth sequencer
+
+The step-synth is the one device that plays itself, and its timing decisions
+are kept here because they are the ones a second sequenced device would face
+again.
+
+### Transport and clock arrive as MIDI events
+
+`MidiParser` emits `Clock`, `Start`, `Continue` and `Stop` as events, without
+disturbing running status — real-time bytes interleave mid-message and always
+have. The track-based devices ignore them in `handle_midi`; a device that
+sequences itself handles them in its own router. Nothing about the drum
+devices' input changed: a byte they used to drop is now an event they discard.
+
+### Two clocks, and only one of them is sample-accurate
+
+Under the internal tempo a step's boundary is computed, so a trigger lands on
+the sample it was scheduled for. Under an external clock the boundary *arrives*
+— 24 pulses per quarter note, applied between blocks — so the sequencer is
+block-accurate and no arithmetic in the engine changes that.
+
+Clock pulses are counted **only** when `CLK.SRC` is external and the transport
+is running. A device on its own tempo that also counted pulses would advance
+the playhead twice. Free-run wins over the external clock: it is the "play with
+nothing driving you" control, and a sequence that both free-runs and waits for
+pulses would do neither.
+
+### Windows are scheduled a step ahead
+
+A negative step offset means the step lands *before* its own boundary, and a
+sequencer that only looks at the step it is standing on cannot do that — by the
+time the playhead arrives the moment has passed. So under the internal clock
+the next step's window is scheduled as soon as the current one is entered, and
+both windows are live; whichever is due first fires, which is also what makes
+an early step interleave correctly with the tail of the previous step's
+ratchets. The playhead still moves at the boundary.
+
+Three consequences, all deliberate:
+
+- A step's gate, ratchet and offset are read a step early; pitch, velocity,
+  enable and solo are read when the trigger fires, so muting mid-window works.
+- A tempo change takes effect from the next step, not mid-step.
+- There is no lookahead under an external clock, because the next boundary is
+  not known until the pulses arrive. An early offset lands on the boundary.
+
+Ratchets are spaced from the scheduled trigger time rather than from whenever
+the last one fired, so one late trigger does not drag the rest of the ratchet
+with it. At most one trigger fires per sample; a second one due on the same
+sample lands one sample later.
+
+### A stopped sequencer owes nothing
+
+Windows are dropped whenever nothing is driving the sequence. `Continue` then
+re-anchors the step it stopped on at the sample it resumes, instead of
+replaying every step that went by while the transport was stopped — which would
+be a burst of triggers, one per sample, for as long as the stop lasted. A gate
+already scheduled still closes on time: stopping the transport stops the
+sequence, it does not cut a sounding note off.
+
+A muted step leaves a pending gate alone. Its note is not the one that was
+sounding, and a disabled step in the middle of a long gate should not shorten
+it. A rewind is the exception and releases: the gate belongs to a step the
+playhead is no longer on.
+
 ## Output routing
 
 - `MasterOnly` — stereo master bus, existing behavior, bit-identical host
@@ -532,6 +596,7 @@ depending on the digest at all.
 | Machine dispatch | enum, not trait objects |
 | Send FX | delay + reverb + Clouds; bench-gated; always advanced per block |
 | Sequencer | external (MIDI-driven) on the drum devices; internal to step-synth, which owns its steps, clock and effects in one device-wide parameter table |
+| step-synth timing | internal clock is sample-accurate with a one-step lookahead window; an external clock is block-accurate and has no lookahead |
 | Note-off | routed end to end; `Slot::release` is a no-op for one-shots |
 | Sin table | mandatory, `fast::sin_turns` |
 | Sample-accurate triggers | built via `TimedQueue` + `schedule_midi` |

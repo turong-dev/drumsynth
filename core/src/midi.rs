@@ -148,6 +148,11 @@ pub fn handle_midi<E: DeviceEngine<N>, const N: usize>(engine: &mut E, event: Mi
             }
         }
         MidiEvent::Panic => engine.panic(),
+        // Clock and transport. The track-based devices are played from
+        // outside and have nothing to do with them — a device that sequences
+        // itself handles them in its own router, which is why this arm does
+        // nothing rather than `unreachable!()`.
+        MidiEvent::Clock | MidiEvent::Start | MidiEvent::Continue | MidiEvent::Stop => {}
     }
 }
 
@@ -419,6 +424,18 @@ pub enum MidiEvent {
         /// plenty of hardware does) still moves one LSB.
         step: i16,
     },
+    /// MIDI clock (`0xF8`) — 24 pulses per quarter note.
+    ///
+    /// Real-time bytes interleave anywhere, including mid-message, and are
+    /// emitted without disturbing running status. The track-based devices
+    /// ignore them; a device that sequences itself counts them.
+    Clock,
+    /// Start (`0xFA`) — play from the beginning.
+    Start,
+    /// Continue (`0xFB`) — play from where it stopped.
+    Continue,
+    /// Stop (`0xFC`).
+    Stop,
 }
 
 /// Incremental MIDI parser.
@@ -483,9 +500,17 @@ impl MidiParser {
     pub fn push(&mut self, byte: u8) -> Option<MidiEvent> {
         if byte >= 0xF8 {
             // System real-time. Interleaves anywhere, including mid-message,
-            // and must not disturb running status. Clock and transport would
-            // be handled here if you want to sync to the groove box.
-            return None;
+            // and must not disturb running status — so this returns before
+            // touching any state. Clock and transport are emitted as events
+            // for a device that sequences itself; the rest (undefined,
+            // active sensing, reset) are ignored.
+            return match byte {
+                0xF8 => Some(MidiEvent::Clock),
+                0xFA => Some(MidiEvent::Start),
+                0xFB => Some(MidiEvent::Continue),
+                0xFC => Some(MidiEvent::Stop),
+                _ => None,
+            };
         }
 
         if byte >= 0x80 {
@@ -708,6 +733,21 @@ mod tests {
             pub fn get(&self, i: usize) -> MidiEvent {
                 self.items[i].expect("no event at index")
             }
+            /// How many collected events satisfy `f`.
+            ///
+            /// The collector is a fixed array with no iterator, and adding
+            /// one for a handful of assertions is not worth it — but counting
+            /// by predicate is, because real-time bytes now appear among the
+            /// events and several tests need "the notes, not the clocks".
+            pub fn count(&self, f: impl Fn(MidiEvent) -> bool) -> usize {
+                let mut n = 0;
+                for i in 0..self.len {
+                    if f(self.get(i)) {
+                        n += 1;
+                    }
+                }
+                n
+            }
         }
     }
 
@@ -762,7 +802,57 @@ mod tests {
         let mut p = MidiParser::new();
         // MIDI clock (0xF8) injected mid-message, which is legal and common.
         let events = feed(&mut p, &[0x99, 36, 0xF8, 100, 0xF8, 38, 90]);
-        assert_eq!(events.len(), 2, "clock bytes corrupted the stream");
+        // The clock bytes now surface as events of their own; what must not
+        // change is that both notes survive, on the right pitches, in order.
+        assert_eq!(events.len(), 4);
+        assert_eq!(events.get(0), MidiEvent::Clock);
+        assert_eq!(
+            events.get(1),
+            MidiEvent::NoteOn {
+                channel: 9,
+                note: 36,
+                velocity: 100.0 / 127.0
+            }
+        );
+        assert_eq!(events.get(2), MidiEvent::Clock);
+        assert_eq!(
+            events.get(3),
+            MidiEvent::NoteOn {
+                channel: 9,
+                note: 38,
+                velocity: 90.0 / 127.0
+            }
+        );
+    }
+
+    #[test]
+    fn clock_and_transport_are_emitted_without_touching_state() {
+        let mut p = MidiParser::new();
+        // Mid-pair: a status is armed and one data byte is already in.
+        let events = feed(&mut p, &[0x99, 36, 0xFA, 100]);
+        assert_eq!(
+            events.get(0),
+            MidiEvent::Start,
+            "0xFA mid-message should still be a Start"
+        );
+        assert_eq!(
+            events.get(1),
+            MidiEvent::NoteOn {
+                channel: 9,
+                note: 36,
+                velocity: 100.0 / 127.0
+            },
+            "the real-time byte disturbed the message it interrupted"
+        );
+
+        let mut p = MidiParser::new();
+        assert_eq!(feed(&mut p, &[0xF8]).get(0), MidiEvent::Clock);
+        assert_eq!(feed(&mut p, &[0xFB]).get(0), MidiEvent::Continue);
+        assert_eq!(feed(&mut p, &[0xFC]).get(0), MidiEvent::Stop);
+        // Undefined, active sensing and reset are not events.
+        assert!(feed(&mut p, &[0xF9]).is_empty());
+        assert!(feed(&mut p, &[0xFE]).is_empty());
+        assert!(feed(&mut p, &[0xFF]).is_empty());
     }
 
     #[test]
@@ -1188,9 +1278,10 @@ mod tests {
                 64,
             ],
         );
-        assert_eq!(events.len(), 1);
+        let nrpn_count = events.count(|e| !matches!(e, MidiEvent::Clock));
+        assert_eq!(nrpn_count, 1, "the clock bytes disturbed the NRPN pair");
         assert_eq!(
-            events.get(0),
+            events.get(events.len() - 1),
             MidiEvent::Nrpn {
                 channel: 0,
                 group: 1,

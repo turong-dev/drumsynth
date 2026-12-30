@@ -1,13 +1,14 @@
 //! Host-side audition of the step-synth instrument.
 //!
 //! What `render step-synth` writes: a short piece that exercises the voice the
-//! way a player would, so the instrument can be heard before the sequencer
-//! exists to play it. Three passes — the factory patch, a held gate, and a
-//! patch with the modulators opened up — each with a printed timeline.
+//! way a player would, with the transport stopped and the sequencer left out
+//! of it. Three passes — the factory patch, a held gate, and a patch with the
+//! modulators opened up — each with a printed timeline.
 //!
 //! Notes are fired on block boundaries here. That is a limitation of this
-//! harness rather than of the instrument: sample-accurate placement is the
-//! sequencer's job, and the sequencer is not built yet.
+//! harness rather than of the instrument: it applies events between blocks,
+//! where the sequencer places its own triggers to the sample. Auditioning a
+//! running sequence is a separate pass.
 
 use step_synth_engine::{StepSynth, BLOCK, NUM_PARAMS, PARAMS, SAMPLE_RATE};
 

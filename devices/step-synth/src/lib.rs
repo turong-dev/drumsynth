@@ -13,12 +13,12 @@
 //! |--------|------------|
 //! | [`params`] | The instrument's flat parameter table and its `(group, index)` addresses. |
 //! | [`voice`] | The voice: oscillators, filter, envelopes, modulators. |
+//! | [`seq`] | The eight-step sequencer and its two clocks. |
 //!
-//! The sequencer, the clock and the effects wiring are not here yet. The
-//! parameter table already carries their rows, because the addresses are the
-//! wire ABI and a table that grows underneath a control surface is a table
-//! that breaks it; they store values and do nothing else until their phase
-//! lands.
+//! The effects wiring is not here yet. The parameter table already carries its
+//! rows, because the addresses are the wire ABI and a table that grows
+//! underneath a control surface is a table that breaks it; they store values
+//! and do nothing else until their phase lands.
 //!
 //! # Where it runs
 //!
@@ -54,6 +54,7 @@
 extern crate std;
 
 pub mod params;
+pub mod seq;
 pub mod voice;
 
 pub use device_core::dsp;
@@ -62,16 +63,17 @@ pub use device_core::params::{ParamGroup, ParamId, ParamInfo, ParamKind};
 pub use device_core::{BLOCK, DENORMAL_FLOOR, INV_SAMPLE_RATE, SAMPLE_RATE};
 
 pub use params::{address_of, default_params, NUM_PARAMS, PARAMS};
+pub use seq::Sequencer;
 pub use voice::{Dest, Osc, Slope, Voice, Wave};
 
 use device_core::params::resolve;
-use params::P_MASTER;
+use params::{P_MASTER, P_RESET};
 
 /// The instrument.
 ///
-/// Owns its parameter array, the voice, and — as the phases land — the
-/// sequencer, the clock and the effects. `process` renders one [`BLOCK`] of
-/// stereo, both channels the same, because the voice is mono.
+/// Owns its parameter array, the voice and the sequencer. `process` renders
+/// one [`BLOCK`] of stereo, both channels the same, because the voice is
+/// mono. The effects section is not wired yet.
 pub struct StepSynth {
     params: [f32; NUM_PARAMS],
     /// Set when a parameter changed, cleared by the control pass. Without it
@@ -79,6 +81,7 @@ pub struct StepSynth {
     /// is 1,500 times a second of work for parameters that did not move.
     dirty: bool,
     voice: Voice,
+    seq: Sequencer,
 }
 
 impl Default for StepSynth {
@@ -88,13 +91,14 @@ impl Default for StepSynth {
 }
 
 impl StepSynth {
-    /// A fresh instrument on the factory patch, silent until something plays
-    /// it.
+    /// A fresh instrument on the factory patch, stopped and silent until
+    /// something plays it.
     pub fn new() -> Self {
         Self {
             params: default_params(),
             dirty: true,
             voice: Voice::new(),
+            seq: Sequencer::new(),
         }
     }
 
@@ -113,18 +117,35 @@ impl StepSynth {
         self.params[idx]
     }
 
+    /// The sequencer, for the playhead and the transport state.
+    pub fn sequencer(&self) -> &Sequencer {
+        &self.seq
+    }
+
+    /// The step the playhead is on, `0..8`.
+    pub fn playhead(&self) -> usize {
+        self.seq.step()
+    }
+
     /// Set a parameter by flat index.
     ///
     /// Clamped to `0..=1`, and snapped onto an exact option when the row is
     /// discrete — the same snap the NRPN path applies, so a value set
     /// programmatically and one set over the wire cannot disagree about which
     /// option they mean. An index past the end of the table is ignored.
+    ///
+    /// Writing `SEQ.RESET` rewinds the playhead. It is a parameter rather than
+    /// a method because the panel has no other way to reach the engine: it
+    /// speaks NRPN, and this is an address it can send.
     pub fn set_param(&mut self, idx: usize, value: f32) {
         if idx >= NUM_PARAMS {
             return;
         }
         self.params[idx] = quantise(idx, value);
         self.dirty = true;
+        if idx == P_RESET {
+            self.seq.rewind();
+        }
     }
 
     /// Play a note: `semis` semitones from the voice's base pitch, at
@@ -151,8 +172,10 @@ impl StepSynth {
     /// Render one block of stereo.
     ///
     /// The control pass runs first if anything changed, then the modulators
-    /// advance one block, then the per-sample path runs. Master level and the
-    /// final soft clip are applied here rather than in the voice, so the
+    /// advance one block, then the per-sample path runs — with the sequencer
+    /// ticking *inside* that loop, so a trigger lands on the sample it was
+    /// scheduled for rather than at the top of the block. Master level and
+    /// the final soft clip are applied here rather than in the voice, so the
     /// voice stays a voice.
     pub fn process(&mut self, out_l: &mut [f32; BLOCK], out_r: &mut [f32; BLOCK]) {
         if self.dirty {
@@ -163,6 +186,7 @@ impl StepSynth {
 
         let master = self.params[P_MASTER].clamp(0.0, 1.0);
         for i in 0..BLOCK {
+            self.seq.tick(&self.params, &mut self.voice);
             let s = self.voice.tick();
             let out = dsp::fast::soft_clip(s * master);
             out_l[i] = out;
@@ -181,6 +205,10 @@ impl StepSynth {
     /// - `Nrpn` / `NrpnStep` address a parameter by `(group, index)`.
     /// - `ControlChange` 7 writes the master level — into the same parameter
     ///   the master fader writes, so there is one master and not two.
+    /// - `Start` / `Continue` / `Stop` drive the transport, and `Clock`
+    ///   advances the sequence when `CLK.SRC` is external. This is the one
+    ///   device in the suite that is played by transport messages rather than
+    ///   only by notes.
     /// - `Panic` silences the voice.
     pub fn handle_event(&mut self, event: MidiEvent) {
         match event {
@@ -193,6 +221,10 @@ impl StepSynth {
                     self.set_param(P_MASTER, value);
                 }
             }
+            MidiEvent::Clock => self.seq.clock_pulse(&self.params),
+            MidiEvent::Start => self.seq.start(),
+            MidiEvent::Continue => self.seq.continue_playing(),
+            MidiEvent::Stop => self.seq.stop(),
             MidiEvent::Nrpn {
                 group,
                 index,
@@ -265,6 +297,18 @@ fn step_from(info: &ParamInfo, current: f32, step: i16) -> f32 {
 mod tests {
     use super::*;
     use crate::params::*;
+
+    /// Render `seconds` of the instrument, returning the peak output.
+    fn render(s: &mut StepSynth, seconds: f32) -> f32 {
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let mut peak = 0.0f32;
+        let blocks = (seconds * SAMPLE_RATE) as usize / BLOCK;
+        for _ in 0..blocks {
+            s.process(&mut l, &mut r);
+            peak = peak.max(l.iter().fold(0.0f32, |m, &x| m.max(libm::fabsf(x))));
+        }
+        peak
+    }
 
     #[test]
     fn a_new_instrument_starts_on_the_factory_patch() {
@@ -458,5 +502,129 @@ mod tests {
             }
         }
         assert!(peak <= 1.0, "output escaped unity: {peak}");
+    }
+
+    #[test]
+    fn a_start_message_plays_the_sequence() {
+        let mut s = StepSynth::new();
+        s.set_param(P_TEMPO, 0.4);
+        assert_eq!(s.sequencer().trigger_count(), 0);
+
+        s.handle_event(MidiEvent::Start);
+        let peak = render(&mut s, 1.0);
+
+        assert!(peak > 0.0, "a started sequence was silent");
+        assert!(
+            s.sequencer().trigger_count() >= 4,
+            "a second of 8th notes at 120 BPM fired {} triggers",
+            s.sequencer().trigger_count()
+        );
+        assert!(s.playhead() > 0, "the playhead never moved");
+    }
+
+    #[test]
+    fn stop_holds_the_playhead_and_continue_resumes_it() {
+        let mut s = StepSynth::new();
+        s.set_param(P_TEMPO, 0.4);
+        s.handle_event(MidiEvent::Start);
+        render(&mut s, 0.6);
+
+        s.handle_event(MidiEvent::Stop);
+        let frozen = s.playhead();
+        let fired = s.sequencer().trigger_count();
+        render(&mut s, 1.0);
+        assert_eq!(s.playhead(), frozen, "a stopped sequence kept advancing");
+        assert_eq!(
+            s.sequencer().trigger_count(),
+            fired,
+            "a stopped sequence fired"
+        );
+
+        s.handle_event(MidiEvent::Continue);
+        render(&mut s, 0.6);
+        assert!(
+            s.playhead() != frozen,
+            "Continue did not resume the sequence"
+        );
+    }
+
+    #[test]
+    fn free_run_plays_with_no_transport_at_all() {
+        let mut s = StepSynth::new();
+        s.set_param(P_TEMPO, 0.4);
+        s.set_param(P_FREERUN, 1.0);
+        let peak = render(&mut s, 1.0);
+        assert!(peak > 0.0, "a free-running sequence was silent");
+        assert!(!s.sequencer().running(), "free-run started the transport");
+    }
+
+    #[test]
+    fn an_external_clock_drives_the_sequence_over_midi() {
+        let mut s = StepSynth::new();
+        s.set_param(P_CLOCK_SRC, 1.0);
+        // One step per quarter note: 24 pulses.
+        s.set_param(P_RATE, 2.0 / 7.0);
+        s.handle_event(MidiEvent::Start);
+        render(&mut s, 0.05);
+        assert_eq!(s.playhead(), 0, "the sequence moved without a clock");
+
+        for _ in 0..24 {
+            s.handle_event(MidiEvent::Clock);
+        }
+        render(&mut s, 0.05);
+        assert_eq!(s.playhead(), 1, "24 clock pulses did not advance one step");
+
+        for _ in 0..24 {
+            s.handle_event(MidiEvent::Clock);
+        }
+        render(&mut s, 0.05);
+        assert_eq!(s.playhead(), 2);
+    }
+
+    #[test]
+    fn clock_messages_are_ignored_under_the_internal_clock() {
+        // The engine is on its own tempo; a clock on the wire is not a
+        // second transport.
+        let mut s = StepSynth::new();
+        s.set_param(P_TEMPO, 0.4);
+        s.handle_event(MidiEvent::Start);
+        for _ in 0..200 {
+            s.handle_event(MidiEvent::Clock);
+        }
+        render(&mut s, 0.3);
+        // 0.3 s of 8th notes at 120 BPM is one step, whatever the pulses said.
+        assert_eq!(s.playhead(), 1, "the clock messages moved the playhead");
+    }
+
+    #[test]
+    fn writing_the_reset_parameter_rewinds_the_playhead() {
+        let mut s = StepSynth::new();
+        s.set_param(P_TEMPO, 0.4);
+        s.handle_event(MidiEvent::Start);
+        render(&mut s, 0.6);
+        assert!(s.playhead() > 0);
+
+        s.set_param(P_RESET, 1.0);
+        assert_eq!(s.playhead(), 0, "SEQ.RESET did not rewind");
+        assert!(s.sequencer().running(), "SEQ.RESET stopped the transport");
+    }
+
+    #[test]
+    fn a_rewind_over_the_wire_reaches_the_sequencer() {
+        // The panel has no other way in: NRPN is the whole control surface.
+        let mut s = StepSynth::new();
+        s.set_param(P_TEMPO, 0.4);
+        s.handle_event(MidiEvent::Start);
+        render(&mut s, 0.6);
+        assert!(s.playhead() > 0);
+
+        let id = address_of(P_RESET).expect("SEQ.RESET has no address");
+        s.handle_event(MidiEvent::Nrpn {
+            channel: 0,
+            group: id.group as u8,
+            index: id.index,
+            value: NRPN_MAX,
+        });
+        assert_eq!(s.playhead(), 0, "the reset did not arrive over NRPN");
     }
 }
