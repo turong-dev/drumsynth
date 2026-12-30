@@ -34,6 +34,12 @@ use crate::SAMPLE_RATE;
 /// Maximum predelay in samples (~30 ms at 48kHz).
 const PREDELAY_MAX: usize = 1_500;
 
+/// The longest predelay the line can hold, in seconds.
+///
+/// Public so a caller mapping a `0..1` knob onto predelay cannot drift from
+/// the line it is mapping onto.
+pub const MAX_PREDELAY_S: f32 = PREDELAY_MAX as f32 / SAMPLE_RATE;
+
 /// Comb filter with damping lowpass in the feedback path.
 ///
 /// The damping one-pole state is owned (not shared between L and R) so the

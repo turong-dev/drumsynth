@@ -485,6 +485,203 @@ impl Shaper {
     }
 }
 
+/// How many algorithms the one-input stage blends across.
+const WAVE_ALGORITHM_COUNT: usize = 3;
+
+/// Bitcrusher resolution at `timbre` 0 and at `timbre` 1.
+///
+/// Sixteen bits is transparent — the quantisation floor sits near -96 dB — and
+/// two is the point where the waveform stops being a waveform.
+const CRUSH_BITS_MAX: f32 = 16.0;
+const CRUSH_BITS_MIN: f32 = 2.0;
+
+/// Longest sample-and-hold, in samples, at `timbre` 1.
+///
+/// Sixteen samples at 48 kHz is a 3 kHz sample rate: low enough that a bass
+/// note turns into a staircase, high enough that the result is still a tone.
+const CRUSH_HOLD_MAX: u32 = 16;
+
+/// A one-input waveshaper: saturation, sine folding and bitcrushing, blended
+/// by one continuous algorithm parameter.
+///
+/// The master-bus counterpart of [`Shaper`], and the reason it exists: a
+/// master bus has no second signal to offer, and a stage that needs one either
+/// goes silent or has to be fed a drone. Nothing here takes a modulator, so
+/// nothing here can be pointed at silence by accident.
+///
+/// The three algorithms, in the order `algorithm` sweeps them:
+///
+/// - **0 — saturation.** The same cubic soft clip the two-input stage puts in
+///   front of everything else, through first-order ADAA. `drive` sets the
+///   input gain; `timbre` does nothing here.
+/// - **1 — sine fold.** `sin(πx)` through ADAA, trimmed to the saturator's
+///   ceiling so the algorithm knob is not a volume control. `timbre` is the
+///   fold depth.
+/// - **2 — bitcrush.** Bit reduction and a sample-and-hold, both from
+///   `timbre`. No antialiasing, deliberately: the aliasing is the effect.
+///
+/// Bypass is bit-transparent and clears the ADAA states on the edge into it,
+/// exactly as [`Shaper::set_bypass`] does, so a master stage that is off costs
+/// nothing and cannot step when it comes back.
+pub struct WaveShaper {
+    bypass: bool,
+    /// Blend position across [`WAVE_ALGORITHM_COUNT`], pre-scaled.
+    algorithm: f32,
+    /// Which two algorithms are being blended, and how far between them.
+    idx: usize,
+    frac: f32,
+    /// Input gain into the saturator, derived from `drive` at control rate.
+    drive_gain: f32,
+    /// How many times the folder wraps, from `timbre`.
+    fold_depth: f32,
+    /// Quantiser steps per unit amplitude, and the sample-and-hold length,
+    /// both from `timbre`.
+    crush_levels: f32,
+    crush_hold: u32,
+    sat: Adaa1,
+    folder: Adaa1,
+    /// The sample-and-hold's held value, and how many samples it has left.
+    held: f32,
+    hold_left: u32,
+}
+
+impl Default for WaveShaper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WaveShaper {
+    /// A stage at its neutral parameters: saturation, no drive, no fold, a
+    /// bitcrusher too fine to hear.
+    ///
+    /// `const`, unlike [`Shaper::new`]: nothing here needs a setup-time
+    /// `expf`, so an engine can build one in a static initialiser.
+    ///
+    /// These are what `set_parameters(0.0, 0.0, 0.5)` produces;
+    /// `a_new_stage_matches_its_own_neutral_parameters` is the guard on that
+    /// claim, since a `const` constructor cannot call the setter.
+    pub const fn new() -> Self {
+        Self {
+            bypass: false,
+            algorithm: 0.0,
+            idx: 0,
+            frac: 0.0,
+            drive_gain: 1.0,
+            fold_depth: 1.0,
+            crush_levels: 65_536.0,
+            crush_hold: 1,
+            sat: Adaa1 {
+                x_prev: 0.0,
+                big_f_prev: 0.0,
+            },
+            folder: Adaa1 {
+                x_prev: 0.0,
+                big_f_prev: 0.0,
+            },
+            held: 0.0,
+            hold_left: 0,
+        }
+    }
+
+    /// Control-rate parameters, in the same convention as
+    /// [`Shaper::set_parameters`]: `drive` arrives on `0.50..1.00` and maps
+    /// onto `1.0..`[`MAX_DRIVE_GAIN`] of input gain, so a caller can share one
+    /// remap between the two stages.
+    #[inline]
+    pub fn set_parameters(&mut self, algorithm: f32, timbre: f32, drive: f32) {
+        let a = algorithm.clamp(0.0, 1.0);
+        // Scaled so the top of the knob lands *on* the last algorithm rather
+        // than a hair below it, and clamped off the end so the integral part
+        // can always index `idx + 1`.
+        self.algorithm =
+            (a * (WAVE_ALGORITHM_COUNT - 1) as f32).min(WAVE_ALGORITHM_COUNT as f32 - 1.001);
+        let d = ((drive.clamp(0.0, 1.0) - 0.5) * 2.0).clamp(0.0, 1.0);
+        self.drive_gain = 1.0 + d * (MAX_DRIVE_GAIN - 1.0);
+
+        let t = timbre.clamp(0.0, 1.0);
+        self.fold_depth = 1.0 + t * MAX_FOLD_DEPTH;
+        let bits = CRUSH_BITS_MAX + (CRUSH_BITS_MIN - CRUSH_BITS_MAX) * t;
+        self.crush_levels = libm::powf(2.0, bits);
+        self.crush_hold = 1 + (t * (CRUSH_HOLD_MAX - 1) as f32) as u32;
+
+        self.idx = self.algorithm as usize;
+        self.frac = self.algorithm - self.idx as f32;
+    }
+
+    /// Bypass detent, with the same edge behaviour as [`Shaper::set_bypass`]:
+    /// the ADAA and sample-and-hold state is cleared on the way *in*, because
+    /// a bypassed stage does not advance it and a stale state is what makes
+    /// releasing bypass step.
+    #[inline]
+    pub fn set_bypass(&mut self, bypass: bool) {
+        if bypass && !self.bypass {
+            self.reset();
+        }
+        self.bypass = bypass;
+    }
+
+    /// Clear every piece of state the stage carries.
+    pub fn reset(&mut self) {
+        self.sat.reset();
+        self.folder.reset();
+        self.held = 0.0;
+        self.hold_left = 0;
+    }
+
+    /// Shape one sample.
+    #[inline]
+    pub fn tick(&mut self, x: f32) -> f32 {
+        if self.bypass {
+            return x;
+        }
+
+        // Everything downstream reads the saturated signal, so `drive` is the
+        // same control whichever algorithm is selected — and every algorithm
+        // is bounded by the saturator in front of it. All three are evaluated
+        // every sample even when only one is selected, which is what keeps the
+        // ADAA and sample-and-hold state advancing on a continuous input, so
+        // moving the algorithm knob cannot click on a stale one.
+        let sat = self.sat.tick(x * self.drive_gain, clip3, clip3_int);
+        let folded = self.folder.tick(sat * self.fold_depth, fold, fold_int) * (2.0 / 3.0);
+        let crushed = self.crush(sat);
+
+        let algos = [sat, folded, crushed];
+        let a = algos[self.idx];
+        let b = algos[(self.idx + 1).min(WAVE_ALGORITHM_COUNT - 1)];
+        a + (b - a) * self.frac
+    }
+
+    /// Shape a whole block in place.
+    ///
+    /// The master-bus entry point: the bus is a buffer, and a stage that runs
+    /// per sample over one is the same arithmetic with the loop written once
+    /// here instead of at every call site.
+    pub fn process_block(&mut self, buf: &mut [f32]) {
+        for s in buf.iter_mut() {
+            *s = self.tick(*s);
+        }
+    }
+
+    /// Bit reduction plus a sample-and-hold.
+    ///
+    /// Round-half-away-from-zero on a truncating cast rather than a `round`
+    /// call: this runs on the audio path, and the asymmetry is inaudible next
+    /// to the effect.
+    #[inline(always)]
+    fn crush(&mut self, x: f32) -> f32 {
+        if self.hold_left == 0 {
+            let s = x * self.crush_levels;
+            let rounded = if s < 0.0 { s - 0.5 } else { s + 0.5 };
+            self.held = (rounded as i32) as f32 / self.crush_levels;
+            self.hold_left = self.crush_hold - 1;
+        } else {
+            self.hold_left -= 1;
+        }
+        self.held
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,5 +988,145 @@ mod tests {
         assert_eq!(s.fade_m, fast::sin_turns(0.25));
         assert_eq!(s.fold_depth, 1.0 + MAX_FOLD_DEPTH);
         assert_eq!(s.diode_gain, 28.0);
+    }
+
+    /// A `const` constructor cannot call the setter, so the two ways of getting
+    /// a neutral stage have to be checked against each other rather than
+    /// assumed.
+    #[test]
+    fn a_new_stage_matches_its_own_neutral_parameters() {
+        let mut fresh = WaveShaper::new();
+        let mut set = WaveShaper::new();
+        set.set_parameters(0.0, 0.0, 0.5);
+        for k in 0..512 {
+            let x = 0.7 * fast::sin_turns(k as f32 * 7.0 / 512.0);
+            assert_eq!(fresh.tick(x), set.tick(x), "sample {k}");
+        }
+    }
+
+    #[test]
+    fn one_input_bypass_is_transparent_and_releasing_it_does_not_step() {
+        let mut s = WaveShaper::new();
+        s.set_parameters(0.5, 1.0, 1.0);
+
+        // A loud passage, so the states are nowhere near zero.
+        for k in 0..512 {
+            s.tick(0.9 * fast::sin_turns(k as f32 / 64.0));
+        }
+
+        s.set_bypass(true);
+        for k in 0..64 {
+            let x = 0.002 * k as f32;
+            assert_eq!(s.tick(x), x, "bypass shaped sample {k}");
+        }
+
+        // Releasing bypass must not difference the first engaged sample
+        // against the last pre-bypass one. Clearing on the edge into bypass
+        // makes the released stage bit-identical to a fresh one.
+        s.set_bypass(false);
+        let mut fresh = WaveShaper::new();
+        fresh.set_parameters(0.5, 1.0, 1.0);
+        assert_eq!(
+            s.tick(0.02),
+            fresh.tick(0.02),
+            "releasing bypass did not return a cleared stage"
+        );
+    }
+
+    #[test]
+    fn the_one_input_algorithms_are_level_matched_to_each_other() {
+        let mut levels = [0.0f32; 3];
+        for (i, algo) in [0.0f32, 0.5, 1.0].iter().enumerate() {
+            let mut s = WaveShaper::new();
+            s.set_parameters(*algo, 1.0, 1.0);
+            let mut peak = 0.0f32;
+            for k in 0..2048 {
+                let v = s.tick(0.8 * fast::sin_turns(k as f32 * 7.0 / 2048.0));
+                peak = peak.max(v.abs());
+            }
+            levels[i] = peak;
+        }
+        let hi = levels.iter().cloned().fold(0.0f32, f32::max);
+        let lo = levels.iter().cloned().fold(f32::MAX, f32::min);
+        // The bitcrusher can land a hair above the saturator's 2/3 ceiling —
+        // 0.667 rounds to 0.75 at two bits — but nothing here may reach full
+        // scale, and no algorithm may be a volume control.
+        assert!(hi <= 1.0, "an algorithm reaches full scale: {levels:?}");
+        assert!(
+            hi / lo < 2.5,
+            "algorithms differ by more than 8 dB: {levels:?}"
+        );
+    }
+
+    #[test]
+    fn the_crush_reduces_resolution_and_holds_samples() {
+        let mut s = WaveShaper::new();
+        s.set_parameters(1.0, 1.0, 0.5);
+
+        // At the top of the knob the blend is 99.9% bitcrush and a hair of
+        // fold — the clamp that keeps `idx + 1` in range — so a held sample is
+        // not bit-identical to the one before it. Both properties are measured
+        // on a grid coarse enough to see past that: 0.05 against a 0.25
+        // quantiser step.
+        let mut distinct = [0.0f32; 32];
+        let mut n_distinct = 0usize;
+        let mut repeats = 0usize;
+        let mut prev = 0.0f32;
+        for k in 0..256 {
+            let v = s.tick(k as f32 / 256.0 - 0.5);
+            if k > 0 && (v - prev).abs() < 1.0e-3 {
+                repeats += 1;
+            }
+            prev = v;
+            let key = (v * 20.0 + if v < 0.0 { -0.5 } else { 0.5 }) as i32 as f32 / 20.0;
+            if n_distinct < distinct.len() && !distinct[..n_distinct].contains(&key) {
+                distinct[n_distinct] = key;
+                n_distinct += 1;
+            }
+        }
+
+        assert!(
+            repeats > 200,
+            "the sample-and-hold did not hold: {repeats} repeats in 256 samples"
+        );
+        assert!(
+            n_distinct <= 8,
+            "the bit reduction left {n_distinct} distinct levels"
+        );
+    }
+
+    #[test]
+    fn one_input_extreme_inputs_stay_finite() {
+        let mut s = WaveShaper::new();
+        for &algo in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            for &drive in &[0.0f32, 0.5, 0.75, 1.0] {
+                s.reset();
+                s.set_parameters(algo, 1.0, drive);
+                for x in [12.0f32, -9.0, 0.0, 1.0e-30, -1.0e-30, 4.0, -4.0] {
+                    assert!(
+                        s.tick(x).is_finite(),
+                        "non-finite for algo {algo} drive {drive} at {x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn process_block_is_the_per_sample_path() {
+        let mut block = WaveShaper::new();
+        let mut single = WaveShaper::new();
+        block.set_parameters(0.7, 0.4, 0.8);
+        single.set_parameters(0.7, 0.4, 0.8);
+
+        let mut buf = [0.0f32; 64];
+        for (k, s) in buf.iter_mut().enumerate() {
+            *s = 0.6 * fast::sin_turns(k as f32 * 3.0 / 64.0);
+        }
+        let input = buf;
+        block.process_block(&mut buf);
+        for k in 0..64 {
+            assert_eq!(single.tick(input[k]), buf[k], "sample {k}");
+        }
     }
 }
