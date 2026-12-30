@@ -1,16 +1,17 @@
 //! Host-side audition of the step-synth instrument.
 //!
 //! What `render step-synth` writes: a short piece that exercises the voice the
-//! way a player would, with the transport stopped and the sequencer left out
-//! of it. Three passes — the factory patch, a held gate, and a patch with the
-//! modulators opened up — each with a printed timeline.
+//! way a player would, then the sequencer the way the instrument plays itself.
+//! Four passes — the factory patch, a held gate, a patch with the modulators
+//! opened up, and eight steps on the internal clock — each with a printed
+//! timeline.
 //!
-//! Notes are fired on block boundaries here. That is a limitation of this
-//! harness rather than of the instrument: it applies events between blocks,
-//! where the sequencer places its own triggers to the sample. Auditioning a
-//! running sequence is a separate pass.
+//! The notes in the first three passes are fired on block boundaries here.
+//! That is a limitation of this harness rather than of the instrument: it
+//! applies events between blocks, where the sequencer places its own triggers
+//! to the sample. The fourth pass is the one that hears the sequencer do that.
 
-use step_synth_engine::{StepSynth, BLOCK, NUM_PARAMS, PARAMS, SAMPLE_RATE};
+use step_synth_engine::{MidiEvent, StepSynth, BLOCK, NUM_PARAMS, PARAMS, SAMPLE_RATE};
 
 use crate::wav::append_block;
 
@@ -22,6 +23,10 @@ enum Event {
     Release,
     /// Set a parameter by flat index.
     Param(usize, f32),
+    /// MIDI `Start`: rewind to step 1 and play.
+    Start,
+    /// MIDI `Stop`.
+    Stop,
 }
 
 /// Render the demo, with any `NAME=VALUE` overrides applied first.
@@ -94,8 +99,71 @@ pub fn render_demo(overrides: &[(usize, f32)]) -> (Vec<f32>, Vec<(f32, String)>)
     }
     let end = at + 3.0;
     run(&mut engine, &mut out, at, &notes, end);
+    at = out.len() as f32 / 2.0 / SAMPLE_RATE;
+
+    // --- pass 4: the sequencer -----------------------------------------
+    marks.push((
+        at,
+        "the sequencer: eight steps on the internal clock, gate mode, with a \
+         ratchet, an early step and a muted one"
+            .into(),
+    ));
+    let events = sequence_events(at);
+    run(&mut engine, &mut out, at, &events, at + SEQUENCE_SECONDS);
 
     (out, marks)
+}
+
+/// How long the sequencer pass runs.
+///
+/// Two cycles of eight 8th-note steps at 120 BPM, which is 2 s a cycle.
+const SEQUENCE_SECONDS: f32 = 4.0;
+
+/// The sequencer pass: eight steps on the instrument's own clock.
+///
+/// Factored out of [`render_demo`] so a test can drive exactly what the demo
+/// drives and assert that the sequencer fired, rather than inferring it from a
+/// digest. The modulators go back to no effect first, so what is heard is the
+/// sequencing and not the patch pass 3 left behind.
+fn sequence_events(at: f32) -> Vec<(f32, Event)> {
+    use step_synth_engine::params::{
+        step_param, F_ENABLE, F_OFFSET, F_PITCH, F_RATCHET, P_GATE_MODE, P_LFO1_DEP, P_RATE,
+        P_SLP_DEP, P_TEMPO,
+    };
+
+    let mut events = vec![
+        // A bipolar depth at centre is no effect — the factory patch's own
+        // default, and what pass 3 moved away from.
+        (at, Event::Param(P_LFO1_DEP, 0.5)),
+        (at, Event::Param(P_SLP_DEP, 0.5)),
+        // Gate mode, so a step's gate length and a ratchet's retriggers are
+        // both audible; in trigger mode the gate parameter does nothing at all.
+        (at, Event::Param(P_GATE_MODE, 1.0)),
+        // 120 BPM in 8th notes. Both are the factory values, stated here so
+        // the pass does not silently depend on them.
+        (at, Event::Param(P_TEMPO, 0.4)),
+        (at, Event::Param(P_RATE, 4.0 / 7.0)),
+    ];
+
+    // One option per semitone over ±36, so a semitone is 1/72 of the row.
+    let pitches = [0.0, 0.0, 7.0, 12.0, 0.0, 3.0, 7.0, -12.0];
+    for (step, semis) in pitches.iter().enumerate() {
+        events.push((
+            at,
+            Event::Param(step_param(step, F_PITCH), (semis + 36.0) / 72.0),
+        ));
+    }
+
+    // Step 3 retriggers three times inside its window; step 5 lands early, half
+    // of the offset range below centre; step 6 is muted, so the clock advances
+    // over it in silence.
+    events.push((at, Event::Param(step_param(3, F_RATCHET), 2.0 / 7.0)));
+    events.push((at, Event::Param(step_param(5, F_OFFSET), 0.25)));
+    events.push((at, Event::Param(step_param(6, F_ENABLE), 0.0)));
+
+    events.push((at + 0.05, Event::Start));
+    events.push((at + SEQUENCE_SECONDS - 0.1, Event::Stop));
+    events
 }
 
 /// Render `events` (absolute seconds) into `out`, from `start` up to `until`.
@@ -123,6 +191,8 @@ fn run(
                 Event::Note(semis, velocity) => engine.trigger(*semis, *velocity),
                 Event::Release => engine.release(),
                 Event::Param(idx, value) => engine.set_param(*idx, *value),
+                Event::Start => engine.handle_event(MidiEvent::Start),
+                Event::Stop => engine.handle_event(MidiEvent::Stop),
             }
             next += 1;
         }
@@ -183,7 +253,7 @@ mod tests {
     fn the_demo_renders_finite_bounded_audio() {
         let (samples, marks) = render_demo(&[]);
         assert!(!samples.is_empty());
-        assert_eq!(marks.len(), 3, "the demo should print a timeline");
+        assert_eq!(marks.len(), 4, "the demo should print a timeline");
         for (i, s) in samples.iter().enumerate() {
             assert!(s.is_finite(), "non-finite sample at {i}");
             assert!(s.abs() <= 1.0, "sample {i} escaped unity: {s}");
@@ -208,5 +278,32 @@ mod tests {
 
         assert!(apply_param_arg(&mut engine, "NOT.A.PARAM=1").is_err());
         assert!(apply_param_arg(&mut engine, "CUTOFF").is_err());
+    }
+
+    #[test]
+    fn the_sequence_pass_fires_the_sequencer() {
+        let mut engine = StepSynth::new();
+        let mut out = Vec::new();
+        run(
+            &mut engine,
+            &mut out,
+            0.0,
+            &sequence_events(0.0),
+            SEQUENCE_SECONDS,
+        );
+
+        // Two cycles of eight steps, less the muted one, plus the two extra
+        // triggers step 3's ratchet adds. The last window may not have fired
+        // before the Stop, so this is a floor rather than an exact count.
+        let fired = engine.sequencer().trigger_count();
+        assert!(fired >= 12, "the sequencer fired {fired} triggers");
+        assert!(
+            !engine.sequencer().running(),
+            "the pass left the transport running"
+        );
+        assert!(
+            out.iter().any(|&s| s != 0.0),
+            "a running sequence rendered silence"
+        );
     }
 }

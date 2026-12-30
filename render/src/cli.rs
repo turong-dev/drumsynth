@@ -24,9 +24,9 @@ pub(crate) enum Command {
     },
     /// Render the step-synth instrument's demo to a WAV file.
     ///
-    /// Three passes over the voice — the factory patch, a held gate, and a
-    /// patch with the modulators opened up — with a printed timeline. Until
-    /// the sequencer exists this is how the instrument is auditioned.
+    /// Four passes — the factory patch, a held gate, a patch with the
+    /// modulators opened up, and eight steps on the sequencer's own clock —
+    /// with a printed timeline.
     StepSynth {
         /// Output path.
         #[arg(short, long, default_value = "step-synth.wav")]
