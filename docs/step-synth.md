@@ -69,6 +69,14 @@ NOISE ┘          │
   (OSC1 modulated by OSC2, or the reverse), ALG picks crossfade / sine
   fold / analog ring / digital ring, TIM is the timbre, MIX is the
   dry/wet. Zero MIX bypasses the stage bit-transparently.
+- **Drive is the shaper's input gain.** `DRIVE` on the synth page feeds
+  the oscillator-level shaper (1 + 7× at full scale), and `OUT.DRV` on
+  the FX page feeds the master-bus shaper. They are the same control at
+  two levels: the voice shaper colours the oscillator pair before the
+  filter, the master shaper colours the whole mix on its way out. Both
+  stages were added after the original DFAM-shaped design; the voice shaper
+  in particular is what makes the oscillator pair a single timbre rather
+  than two sources summed.
 - **Drive** — input gain into the shaper.
 
 **LFO mode** is the free-run / reset-on-gate choice: reset on gate
@@ -179,6 +187,11 @@ the sequencer page's 24 knobs and 8 faders are spoken for.
   the eight names for the row the hand is on. Per-control readout uses
   arrangement 1 (name + text value), not the default 4, because relative
   encoders have no raw value to render.
+- **Touch on any control raises its per-control readout**, so the OLED names
+  the parameter and shows its value — the panel has no labels, so touch is
+  how you find out what a control is. Encoders additionally anchor a turn in
+  progress. Faders are not anchored (they have nothing to keep), but they do
+  raise a readout while held.
 
 ## Panel implementation notes
 
