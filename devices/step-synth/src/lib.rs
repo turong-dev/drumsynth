@@ -66,14 +66,51 @@ pub use params::{address_of, default_params, NUM_PARAMS, PARAMS};
 pub use seq::Sequencer;
 pub use voice::{Dest, Osc, ShapeSrc, Slope, Voice, Wave};
 
+use device_core::dsp::fx::delay::MAX_DELAY_S;
+use device_core::dsp::fx::reverb::MAX_PREDELAY_S;
+use device_core::dsp::{SendFx, WaveShaper};
 use device_core::params::resolve;
-use params::{P_MASTER, P_RESET};
+use params::{
+    P_DLY_FB, P_DLY_MIX, P_DLY_SYNC, P_DLY_TIME, P_DLY_TONE, P_MASTER, P_OUT_ALG, P_OUT_DRV,
+    P_OUT_MIX, P_OUT_TIM, P_RESET, P_RVB_DAMP, P_RVB_FB, P_RVB_MIX, P_RVB_PRE,
+};
+use seq::{div_pulses, external, synced_delay_s};
+
+/// A wet bus quieter than this is not a tail worth reporting.
+///
+/// -140 dB: well above the denormal floor, well below anything a DAC resolves.
+/// The question `is_active` answers is "is the instrument still making sound",
+/// not "how loud is it".
+const TAIL_FLOOR: f32 = 1.0e-7;
+
+/// Free delay time from a `0..1` knob: 10 ms – 500 ms, logarithmic.
+fn delay_time_s(v: f32) -> f32 {
+    0.01 * libm::powf(50.0, v.clamp(0.0, 1.0))
+}
+
+/// Delay feedback tone from a `0..1` knob: 200 Hz – 12 kHz, logarithmic.
+fn delay_tone_hz(v: f32) -> f32 {
+    200.0 * libm::powf(60.0, v.clamp(0.0, 1.0))
+}
+
+/// Reverb damping from a `0..1` knob: 200 Hz – 16 kHz, logarithmic.
+fn reverb_damp_hz(v: f32) -> f32 {
+    200.0 * libm::powf(80.0, v.clamp(0.0, 1.0))
+}
 
 /// The instrument.
 ///
-/// Owns its parameter array, the voice and the sequencer. `process` renders
-/// one [`BLOCK`] of stereo, both channels the same, because the voice is
-/// mono. The effects section is not wired yet.
+/// Owns its parameter array, the voice, the sequencer and the master bus's
+/// one-input shaper. `process` renders one [`BLOCK`] of stereo — genuinely
+/// stereo once the FX are in, since both the delay and the reverb spread a
+/// mono voice across two lines.
+///
+/// The delay and reverb are **not** owned here. `SendFx` is ~256 KB, `new()`
+/// would build that as a stack local, and the in-place constructor that avoids
+/// it is `unsafe`, which this crate denies. So `process` takes the caller's
+/// `&mut SendFx`: the host boxes one, the firmware places one in `.uninit`
+/// OCRAM, and the engine stays `no_std`, alloc-free and unsafe-free. The
+/// cost is that a caller cannot forget it exists, which is the point.
 pub struct StepSynth {
     params: [f32; NUM_PARAMS],
     /// Set when a parameter changed, cleared by the control pass. Without it
@@ -82,6 +119,13 @@ pub struct StepSynth {
     dirty: bool,
     voice: Voice,
     seq: Sequencer,
+    /// The master bus's one-input shaper.
+    out_shaper: WaveShaper,
+    /// Set by [`Self::reset`]; the next `process` flushes the caller's FX,
+    /// which is the first place this engine has a reference to them.
+    flush_fx: bool,
+    /// Whether the wet bus carried signal in the most recent block.
+    tail_active: bool,
 }
 
 impl Default for StepSynth {
@@ -99,6 +143,9 @@ impl StepSynth {
             dirty: true,
             voice: Voice::new(),
             seq: Sequencer::new(),
+            out_shaper: WaveShaper::new(),
+            flush_fx: false,
+            tail_active: false,
         }
     }
 
@@ -160,38 +207,114 @@ impl StepSynth {
     }
 
     /// Silence immediately, leaving the parameters alone.
+    ///
+    /// The caller's FX are flushed on the next `process`.
     pub fn reset(&mut self) {
         self.voice.reset();
+        self.out_shaper.reset();
+        self.flush_fx = true;
     }
 
-    /// True while the voice can still make sound.
-    pub fn is_active(&self) -> bool {
-        self.voice.is_active()
-    }
-
-    /// Render one block of stereo.
+    /// True while the instrument can still make sound: the voice, or an FX
+    /// tail the caller's delay and reverb are still ringing out.
     ///
-    /// The control pass runs first if anything changed, then the modulators
-    /// advance one block, then the per-sample path runs — with the sequencer
-    /// ticking *inside* that loop, so a trigger lands on the sample it was
-    /// scheduled for rather than at the top of the block. Master level and
-    /// the final soft clip are applied here rather than in the voice, so the
-    /// voice stays a voice.
-    pub fn process(&mut self, out_l: &mut [f32; BLOCK], out_r: &mut [f32; BLOCK]) {
+    /// The tail test is the wet bus's peak in the most recent block against
+    /// [`TAIL_FLOOR`]. It is deliberately not a look at the FX's internals:
+    /// `Delay` and `Reverb` do not expose one, and "the bus produced nothing
+    /// audible last block" is the question a caller actually asks.
+    pub fn is_active(&self) -> bool {
+        self.voice.is_active() || self.tail_active
+    }
+
+    /// Push every derived value into the voice, the master shaper and the
+    /// caller's FX. Control rate: it only runs when a parameter moved.
+    fn control(&mut self, fx: &mut SendFx) {
+        self.voice.control(&self.params);
+
+        let p = &self.params;
+        let out_mix = p[P_OUT_MIX].clamp(0.0, 1.0);
+        self.out_shaper.set_parameters(
+            p[P_OUT_ALG].clamp(0.0, 1.0),
+            p[P_OUT_TIM].clamp(0.0, 1.0),
+            0.50 + 0.50 * p[P_OUT_DRV].clamp(0.0, 1.0),
+        );
+        self.out_shaper.set_bypass(out_mix <= 0.0);
+
+        // A synced delay follows the active clock: the measured pulse interval
+        // under an external one, the `TEMPO` knob otherwise. That is the same
+        // choice the sequencer makes about what is driving it.
+        let time_s = if p[P_DLY_SYNC] > 0.5 {
+            let measured = if external(p) {
+                self.seq.samples_per_pulse()
+            } else {
+                None
+            };
+            synced_delay_s(p, div_pulses(p), measured, MAX_DELAY_S)
+        } else {
+            delay_time_s(p[P_DLY_TIME])
+        };
+        fx.delay.set_params(
+            time_s,
+            0.98 * p[P_DLY_FB].clamp(0.0, 1.0),
+            delay_tone_hz(p[P_DLY_TONE]),
+            p[P_DLY_MIX].clamp(0.0, 1.0),
+        );
+        fx.reverb.set_params(
+            MAX_PREDELAY_S * p[P_RVB_PRE].clamp(0.0, 1.0),
+            0.97 * p[P_RVB_FB].clamp(0.0, 1.0),
+            reverb_damp_hz(p[P_RVB_DAMP]),
+            p[P_RVB_MIX].clamp(0.0, 1.0),
+        );
+    }
+
+    /// Render one block of stereo into the caller's FX bus.
+    ///
+    /// The control pass runs first if anything changed — the voice's
+    /// coefficients and every FX parameter — then the modulators advance one
+    /// block, then the per-sample path runs with the sequencer ticking *inside*
+    /// it, so a trigger lands on the sample it was scheduled for rather than at
+    /// the top of the block. The master shaper and the FX are block-rate and
+    /// run after that loop; master level and the final soft clip are applied
+    /// last, so the wet bus is clipped too.
+    pub fn process(&mut self, fx: &mut SendFx, out_l: &mut [f32; BLOCK], out_r: &mut [f32; BLOCK]) {
+        if self.flush_fx {
+            fx.reset();
+            self.flush_fx = false;
+        }
         if self.dirty {
-            self.voice.control(&self.params);
+            self.control(fx);
             self.dirty = false;
         }
         self.voice.tick_block();
 
         let master = self.params[P_MASTER].clamp(0.0, 1.0);
-        for i in 0..BLOCK {
+        let mut mono = [0.0f32; BLOCK];
+        for s in mono.iter_mut() {
             self.seq.tick(&self.params, &mut self.voice);
-            let s = self.voice.tick();
-            let out = dsp::fast::soft_clip(s * master);
-            out_l[i] = out;
-            out_r[i] = out;
+            *s = self.voice.tick();
         }
+
+        // The master shaper is an insert, not a parallel path: the FX are fed
+        // the shaped signal, so a delay repeats what the bus sounds like.
+        self.out_shaper.process_block(&mut mono);
+
+        // Both FX accumulate into their output, so the wet buffers start at
+        // zero and the dry signal is added afterwards.
+        let mut wet_l = [0.0f32; BLOCK];
+        let mut wet_r = [0.0f32; BLOCK];
+        fx.delay.process_block(&mono, &mono, &mut wet_l, &mut wet_r);
+        fx.reverb
+            .process_block(&mono, &mono, &mut wet_l, &mut wet_r);
+
+        let mut wet_peak = 0.0f32;
+        for i in 0..BLOCK {
+            let wl = if wet_l[i] < 0.0 { -wet_l[i] } else { wet_l[i] };
+            let wr = if wet_r[i] < 0.0 { -wet_r[i] } else { wet_r[i] };
+            wet_peak = wet_peak.max(wl).max(wr);
+            out_l[i] = dsp::fast::soft_clip((mono[i] + wet_l[i]) * master);
+            out_r[i] = dsp::fast::soft_clip((mono[i] + wet_r[i]) * master);
+        }
+        self.tail_active = wet_peak > TAIL_FLOOR;
     }
 
     /// Apply one parsed MIDI event.
@@ -301,10 +424,11 @@ mod tests {
     /// Render `seconds` of the instrument, returning the peak output.
     fn render(s: &mut StepSynth, seconds: f32) -> f32 {
         let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let mut fx = SendFx::new();
         let mut peak = 0.0f32;
         let blocks = (seconds * SAMPLE_RATE) as usize / BLOCK;
         for _ in 0..blocks {
-            s.process(&mut l, &mut r);
+            s.process(&mut fx, &mut l, &mut r);
             peak = peak.max(l.iter().fold(0.0f32, |m, &x| m.max(libm::fabsf(x))));
         }
         peak
@@ -320,8 +444,9 @@ mod tests {
     fn silent_until_something_plays_it() {
         let mut s = StepSynth::new();
         let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let mut fx = SendFx::new();
         for _ in 0..100 {
-            s.process(&mut l, &mut r);
+            s.process(&mut fx, &mut l, &mut r);
             assert!(
                 l.iter().all(|&x| x == 0.0),
                 "an unplayed instrument made sound"
@@ -334,6 +459,7 @@ mod tests {
         let mut s = StepSynth::new();
         s.set_param(P_GATE_MODE, 1.0);
         let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let mut fx = SendFx::new();
 
         s.handle_event(MidiEvent::NoteOn {
             channel: 0,
@@ -342,7 +468,7 @@ mod tests {
         });
         let mut peak = 0.0f32;
         for _ in 0..50 {
-            s.process(&mut l, &mut r);
+            s.process(&mut fx, &mut l, &mut r);
             peak = peak.max(l.iter().fold(0.0f32, |m, &x| m.max(libm::fabsf(x))));
         }
         assert!(peak > 0.0, "a note-on produced silence");
@@ -352,7 +478,7 @@ mod tests {
             note: 60,
         });
         for _ in 0..(SAMPLE_RATE as usize / BLOCK * 6) {
-            s.process(&mut l, &mut r);
+            s.process(&mut fx, &mut l, &mut r);
         }
         assert!(!s.is_active(), "the gate never closed");
     }
@@ -493,9 +619,10 @@ mod tests {
         }
         s.trigger(36.0, 1.0);
         let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let mut fx = SendFx::new();
         let mut peak = 0.0f32;
         for _ in 0..(SAMPLE_RATE as usize / BLOCK) {
-            s.process(&mut l, &mut r);
+            s.process(&mut fx, &mut l, &mut r);
             for &x in l.iter() {
                 assert!(x.is_finite(), "non-finite sample");
                 peak = peak.max(libm::fabsf(x));
@@ -626,5 +753,92 @@ mod tests {
             value: NRPN_MAX,
         });
         assert_eq!(s.playhead(), 0, "the reset did not arrive over NRPN");
+    }
+
+    #[test]
+    fn the_engine_does_not_own_the_fx() {
+        // The ~256 KB `SendFx` lives with the caller, so the engine struct
+        // stays small enough to place anywhere. This is the guard on that: if
+        // the FX ever move inside, this fails and the placement question — and
+        // the `unsafe` in-place constructor that goes with it — is back.
+        let size = core::mem::size_of::<StepSynth>();
+        assert!(size < 4096, "the engine grew to {size} bytes");
+    }
+
+    #[test]
+    fn a_delay_tail_keeps_the_instrument_active() {
+        // The voice runs out long before a delay does. `is_active` reports the
+        // instrument, not the voice, or a caller that stops rendering on it
+        // cuts the tail off.
+        let mut s = StepSynth::new();
+        s.set_param(P_DLY_MIX, 0.9);
+        s.set_param(P_DLY_FB, 0.9);
+        let mut fx = SendFx::new();
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+
+        s.trigger(0.0, 1.0);
+        for _ in 0..(SAMPLE_RATE as usize / BLOCK * 2) {
+            s.process(&mut fx, &mut l, &mut r);
+        }
+        assert!(!s.voice.is_active(), "the voice was still sounding");
+        assert!(s.is_active(), "a ringing delay was reported as silence");
+    }
+
+    #[test]
+    fn a_tail_ends() {
+        let mut s = StepSynth::new();
+        s.set_param(P_DLY_MIX, 0.9);
+        s.set_param(P_DLY_FB, 0.9);
+        let mut fx = SendFx::new();
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+
+        s.trigger(0.0, 1.0);
+        // 0.9 feedback on a 48 ms line is under -140 dB after about seven
+        // seconds; twelve is comfortably past it.
+        for _ in 0..(SAMPLE_RATE as usize / BLOCK * 12) {
+            s.process(&mut fx, &mut l, &mut r);
+        }
+        assert!(!s.is_active(), "the tail never ended");
+    }
+
+    #[test]
+    fn a_panic_flushes_the_fx() {
+        let mut s = StepSynth::new();
+        s.set_param(P_DLY_MIX, 0.9);
+        s.set_param(P_DLY_FB, 0.9);
+        let mut fx = SendFx::new();
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+
+        s.trigger(0.0, 1.0);
+        for _ in 0..200 {
+            s.process(&mut fx, &mut l, &mut r);
+        }
+        assert!(s.is_active(), "nothing was sounding before the panic");
+
+        s.handle_event(MidiEvent::Panic);
+        s.process(&mut fx, &mut l, &mut r);
+        assert!(!s.is_active(), "the panic left a tail ringing");
+    }
+
+    #[test]
+    fn the_master_shaper_changes_the_bus_when_its_mix_is_up() {
+        let mut dry = StepSynth::new();
+        let mut wet = StepSynth::new();
+        wet.set_param(P_OUT_MIX, 1.0);
+        let mut fx = SendFx::new();
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+
+        dry.trigger(0.0, 1.0);
+        wet.trigger(0.0, 1.0);
+        let mut differs = false;
+        for _ in 0..100 {
+            dry.process(&mut fx, &mut l, &mut r);
+            let a = l;
+            wet.process(&mut fx, &mut l, &mut r);
+            if a != l {
+                differs = true;
+            }
+        }
+        assert!(differs, "the master shaper at full mix changed nothing");
     }
 }

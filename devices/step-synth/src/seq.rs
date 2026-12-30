@@ -75,9 +75,9 @@
 use device_core::SAMPLE_RATE;
 
 use crate::params::{
-    step_param, F_ENABLE, F_GATE, F_OFFSET, F_PITCH, F_RATCHET, F_SOLO, F_VEL, NUM_PARAMS,
-    PITCH_COUNT, P_CLOCK_SRC, P_FREERUN, P_RATE, P_SWING, P_TEMPO, RATCHET_COUNT, RATE_COUNT,
-    STEPS,
+    step_param, DIV_COUNT, F_ENABLE, F_GATE, F_OFFSET, F_PITCH, F_RATCHET, F_SOLO, F_VEL,
+    NUM_PARAMS, PITCH_COUNT, P_CLOCK_SRC, P_DLY_DIV, P_FREERUN, P_RATE, P_SWING, P_TEMPO,
+    RATCHET_COUNT, RATE_COUNT, STEPS,
 };
 use crate::voice::Voice;
 
@@ -90,6 +90,23 @@ pub const PPQN: u32 = 24;
 /// clocks share: the internal one divides a beat by 24 and multiplies back,
 /// and the external one counts them.
 pub const RATE_PULSES: [u32; RATE_COUNT as usize] = [96, 48, 24, 18, 12, 8, 6, 3];
+
+/// Delay divisions the `DLY.DIV` parameter selects between, in MIDI-clock
+/// pulses.
+///
+/// Pulses for the same reason [`RATE_PULSES`] is: it is the unit both clocks
+/// share, so a synced delay stays in time whether the tempo comes from the
+/// `TEMPO` knob or from pulses on the wire. 24 is a quarter note, so this runs
+/// from a 32nd (3) to a half (48), with the triplets a step sequencer reaches
+/// for.
+pub const DIV_PULSES: [u32; DIV_COUNT as usize] = [3, 4, 6, 8, 12, 16, 24, 48];
+
+/// The shortest division a synced delay falls back to: a 32nd note.
+///
+/// The floor of the halving in [`synced_delay_s`]. A 32nd fits the delay line
+/// at every tempo the instrument can be set to, so a fallback that stops here
+/// is always a delay that is still in time.
+const MIN_DIV_PULSES: u32 = 3;
 
 /// How far a step's offset can move it, as a fraction of a step.
 ///
@@ -282,6 +299,16 @@ impl Sequencer {
     /// The last trigger fired: `(step, semitones, velocity)`.
     pub fn last_trigger(&self) -> Option<(u8, f32, f32)> {
         self.last_trigger
+    }
+
+    /// The measured interval between the last two external clock pulses, in
+    /// samples, or `None` until two pulses have arrived.
+    pub fn samples_per_pulse(&self) -> Option<f32> {
+        if self.samples_per_pulse > 0.0 {
+            Some(self.samples_per_pulse)
+        } else {
+            None
+        }
     }
 
     /// How many triggers have fired since power-on.
@@ -521,7 +548,10 @@ impl Sequencer {
 }
 
 /// Is this device following an external clock?
-fn external(p: &[f32; NUM_PARAMS]) -> bool {
+///
+/// Public because the delay sync has to answer the same question the sequencer
+/// does: it follows the active clock, and free-run wins over an external one.
+pub fn external(p: &[f32; NUM_PARAMS]) -> bool {
     // Free-run wins: it is the "play with nothing driving you" control, and a
     // sequence that both free-runs and waits for clock pulses would do
     // neither.
@@ -532,6 +562,42 @@ fn external(p: &[f32; NUM_PARAMS]) -> bool {
 pub fn rate_pulses(p: &[f32; NUM_PARAMS]) -> u32 {
     let i = (p[P_RATE].clamp(0.0, 1.0) * (RATE_COUNT - 1) as f32 + 0.5) as usize;
     RATE_PULSES[i.min(RATE_COUNT as usize - 1)]
+}
+
+/// Delay division, in MIDI-clock pulses, from the `DLY.DIV` parameter.
+pub fn div_pulses(p: &[f32; NUM_PARAMS]) -> u32 {
+    let i = (p[P_DLY_DIV].clamp(0.0, 1.0) * (DIV_COUNT - 1) as f32 + 0.5) as usize;
+    DIV_PULSES[i.min(DIV_COUNT as usize - 1)]
+}
+
+/// Seconds a delay synced to `pulses` should last.
+///
+/// Follows the active clock: `samples_per_pulse` is the sequencer's measured
+/// interval under an external clock and `None` under the internal tempo, which
+/// is the same choice the sequencer makes about what is driving it.
+///
+/// The division halves until it fits `max_s`, so a slow tempo plays a shorter
+/// division rather than one that drifts against the sequence — the alternative
+/// being a longer delay line, which is a memory decision rather than a musical
+/// one. It never goes below a 32nd note; past that the result is clamped, which
+/// is the honest answer for a clock slower than the line can follow.
+pub fn synced_delay_s(
+    p: &[f32; NUM_PARAMS],
+    pulses: u32,
+    samples_per_pulse: Option<f32>,
+    max_s: f32,
+) -> f32 {
+    let seconds_per_pulse = match samples_per_pulse {
+        Some(spp) if spp > 0.0 => spp / SAMPLE_RATE,
+        _ => 60.0 / tempo_bpm(p) / PPQN as f32,
+    };
+    let mut pulses = pulses.max(1);
+    let mut seconds = pulses as f32 * seconds_per_pulse;
+    while seconds > max_s && pulses > MIN_DIV_PULSES {
+        pulses /= 2;
+        seconds = pulses as f32 * seconds_per_pulse;
+    }
+    seconds.min(max_s)
 }
 
 /// Tempo in BPM, from the `TEMPO` parameter.
@@ -585,7 +651,7 @@ pub fn step_plays(p: &[f32; NUM_PARAMS], step: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::{default_params, P_GATE_MODE, P_RESET};
+    use crate::params::{default_params, P_DLY_DIV, P_GATE_MODE, P_RESET, P_TEMPO};
     use std::vec;
     use std::vec::Vec;
 
@@ -1302,5 +1368,48 @@ mod tests {
             (step_param(2, F_OFFSET), 0.0),
         ]);
         assert_eq!(run(&p, 1.0), run(&p, 1.0));
+    }
+
+    #[test]
+    fn the_division_parameter_selects_a_pulse_count() {
+        let mut p = default_params();
+        for (i, pulses) in DIV_PULSES.iter().enumerate() {
+            p[P_DLY_DIV] = i as f32 / (DIV_COUNT - 1) as f32;
+            assert_eq!(div_pulses(&p), *pulses, "option {i}");
+        }
+    }
+
+    #[test]
+    fn a_synced_delay_follows_the_internal_tempo() {
+        let mut p = default_params();
+        p[P_TEMPO] = 0.4; // 120 BPM
+                          // A quarter note at 120 BPM is half a second, which is the whole line.
+        let s = synced_delay_s(&p, 24, None, 0.5);
+        assert!((s - 0.5).abs() < 1.0e-4, "a quarter at 120 BPM was {s}");
+    }
+
+    #[test]
+    fn a_synced_delay_halves_until_it_fits() {
+        let mut p = default_params();
+        p[P_TEMPO] = 0.0; // 40 BPM: a beat is 1.5 s
+                          // A half note is 3 s, which a half-second line cannot hold. It halves
+                          // to a 16th — 6 pulses, 0.375 s — rather than drifting out of time.
+        let s = synced_delay_s(&p, 48, None, 0.5);
+        assert!((s - 0.375).abs() < 1.0e-4, "the fallback landed on {s}");
+        // And it never goes below a 32nd, whatever the clock.
+        let slowest = synced_delay_s(&p, 3, None, 0.5);
+        assert!((slowest - 0.1875).abs() < 1.0e-4, "a 32nd was {slowest}");
+    }
+
+    #[test]
+    fn a_synced_delay_follows_a_measured_external_clock() {
+        let p = default_params();
+        // 500 samples a pulse is 240 BPM, so a quarter is 24 pulses = 12,000
+        // samples = 0.25 s — and the `TEMPO` knob, which says 120, is ignored.
+        let s = synced_delay_s(&p, 24, Some(500.0), 0.5);
+        assert!(
+            (s - 0.25).abs() < 1.0e-6,
+            "the measured clock was ignored: {s}"
+        );
     }
 }

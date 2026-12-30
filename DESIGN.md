@@ -610,6 +610,36 @@ the derived control-rate gains moved into `set_parameters` so the per-sample
 path does not recompute them — which is what keeps the block path bit-identical
 for mi-drum.
 
+### The FX belong to the caller, and the master bus has one clip
+
+`SendFx` is ~256 KB, `SendFx::new()` builds that as a stack local, and the
+in-place constructor that avoids it is `unsafe` — which the engine crates deny.
+So `StepSynth` does not own its delay and reverb: `process` takes the caller's
+`&mut SendFx`, pushes every FX parameter into it at control rate, and leaves the
+256 KB with whoever can place it (the host boxes one, the firmware puts one in
+`.uninit` OCRAM). The engine stays `no_std`, alloc-free and unsafe-free, and a
+caller cannot forget the bus exists.
+
+The chain is: voice → master shaper → delay → reverb → master gain → one soft
+clip. Three things about that are decisions rather than consequences:
+
+- The master shaper is an **insert**, not a parallel path: the FX are fed the
+  shaped signal, so a delay repeats what the bus sounds like.
+- There is **one** clip, at the end. The drum engine clips the wet bus as well
+  because it has an FX-bus drive to clip into; this device has no such row, so
+  a second clip would be a safety net for a control that does not exist.
+- `is_active()` reports the **instrument**, not the voice: the voice, or a wet
+  bus that carried signal above -140 dB in the last block. A caller that stops
+  rendering on `is_active` would otherwise cut every tail off.
+
+A synced delay follows the **active** clock — the sequencer's measured pulse
+interval under an external one, the `TEMPO` knob otherwise — and its division
+halves until it fits the half-second line, never below a 32nd note. A slow tempo
+therefore plays a shorter division rather than one that drifts out of time; the
+alternative is a longer delay line, which is a memory decision. `DLY.SYNC` and
+`DLY.DIV` are appended rather than folded into `DLY.TIME`, because a row that
+means two things in two modes is a row a control surface cannot draw.
+
 ## Output routing
 
 - `MasterOnly` — stereo master bus, existing behavior, bit-identical host
@@ -633,6 +663,8 @@ for mi-drum.
 | Sequencer | external (MIDI-driven) on the drum devices; internal to step-synth, which owns its steps, clock and effects in one device-wide parameter table |
 | step-synth timing | internal clock is sample-accurate with a one-step lookahead window; an external clock is block-accurate and has no lookahead |
 | step-synth shaper | the two-input `core::dsp::shaper` is a voice stage at oscillator level; the master bus gets a one-input stage instead |
+| step-synth FX | caller-owned `&mut SendFx`; the engine owns no delay or reverb, so it stays unsafe-free and small |
+| step-synth delay sync | follows the active clock; the division halves until it fits the half-second line |
 | Note-off | routed end to end; `Slot::release` is a no-op for one-shots |
 | Sin table | mandatory, `fast::sin_turns` |
 | Sample-accurate triggers | built via `TimedQueue` + `schedule_midi` |

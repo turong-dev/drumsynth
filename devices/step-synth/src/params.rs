@@ -23,7 +23,7 @@
 //! | synth   | `0..=34`     | `VOICE` / `FILTER` / `SHAPER` / `LFO` / `ENV` / `AMP` |
 //! | steps   | `35..=90`    | `SEQ` |
 //! | clock   | `91..=96`    | `GLOBAL` |
-//! | effects | `97..=109`   | `GLOBAL` |
+//! | effects | `97..=111`   | `GLOBAL` |
 //!
 //! The synth section is ordered the way the control surface is: the three
 //! encoder rows first, then the faders, then the oscillator-level shaper. The
@@ -49,7 +49,7 @@ use device_core::params::{mi, resv, ParamGroup, ParamId, ParamInfo, ParamKind};
 /// ceiling the shared track machinery assumes; this device keeps its own
 /// array and is not bound by it, but staying inside the same order of
 /// magnitude keeps the linear `resolve` scan cheap.
-pub const NUM_PARAMS: usize = 110;
+pub const NUM_PARAMS: usize = 112;
 
 // ---------------------------------------------------------------------------
 // Synth section — the 24 encoders, then the 8 faders
@@ -215,14 +215,26 @@ pub const CLOCK_END: usize = CLOCK_BASE + 6;
 
 /// First flat index of the effects section.
 pub const FX_BASE: usize = 97;
-/// Waveshaper algorithm.
-pub const P_WARP_ALG: usize = FX_BASE;
-/// Waveshaper timbre.
-pub const P_WARP_TIM: usize = FX_BASE + 1;
-/// Waveshaper drive.
-pub const P_WARP_DRV: usize = FX_BASE + 2;
-/// Waveshaper dry/wet.
-pub const P_WARP_MIX: usize = FX_BASE + 3;
+/// Master waveshaper algorithm, continuous across saturation, fold and
+/// bitcrush.
+///
+/// The one-input stage on the master bus. It takes no modulator, which is what
+/// makes it a master effect and the two-input [`SHAPE.ALG`](P_SHAPE_ALG) a
+/// voice stage — a bus has no second signal to offer.
+///
+/// The row was `WARP.ALG`, for the Warps-shaped stage this replaces. The
+/// address is unchanged because `(group, index)` is the wire ABI; the name is
+/// not, because nothing ever read the row and a name that names a module which
+/// is not there is worse than no name.
+pub const P_OUT_ALG: usize = FX_BASE;
+/// Master waveshaper timbre — the fold depth, or the bitcrusher's resolution
+/// and sample-and-hold length.
+pub const P_OUT_TIM: usize = FX_BASE + 1;
+/// Master waveshaper drive. Zero is unity input gain, not a bypass: `OUT.MIX`
+/// is the bypass.
+pub const P_OUT_DRV: usize = FX_BASE + 2;
+/// Master waveshaper dry/wet. Zero bypasses the stage, bit-transparently.
+pub const P_OUT_MIX: usize = FX_BASE + 3;
 /// Delay time.
 pub const P_DLY_TIME: usize = FX_BASE + 4;
 /// Delay feedback.
@@ -241,9 +253,17 @@ pub const P_RVB_DAMP: usize = FX_BASE + 10;
 pub const P_RVB_MIX: usize = FX_BASE + 11;
 /// Master level. CC 7 writes here too, so there is one master and not two.
 pub const P_MASTER: usize = FX_BASE + 12;
+/// Sync the delay to the clock the sequencer is following.
+///
+/// Appended rather than folded into `DLY.TIME`: a row that means two different
+/// things in two modes is a row a control surface cannot draw.
+pub const P_DLY_SYNC: usize = FX_BASE + 13;
+/// Delay division, in MIDI-clock pulses, when `DLY.SYNC` is on. Inert
+/// otherwise — `DLY.TIME` is the free time.
+pub const P_DLY_DIV: usize = FX_BASE + 14;
 
 /// One past the last effects parameter.
-pub const FX_END: usize = FX_BASE + 13;
+pub const FX_END: usize = FX_BASE + 15;
 
 // The table must be exactly as long as the constants above say it is.
 const _: () = assert!(FX_END == NUM_PARAMS);
@@ -266,6 +286,8 @@ pub const RATCHET_COUNT: u8 = 8;
 pub const RATE_COUNT: u8 = 8;
 /// Shaper source options: OSC1 modulated by OSC2, or OSC2 by OSC1.
 pub const SRC_COUNT: u8 = 2;
+/// Delay divisions `DLY.DIV` selects between.
+pub const DIV_COUNT: u8 = 8;
 
 // ---------------------------------------------------------------------------
 // The table
@@ -373,10 +395,12 @@ const fn build() -> [ParamInfo; NUM_PARAMS] {
         .with_kind(ParamKind::Discrete { count: BOOL_COUNT });
 
     // --- effects ----------------------------------------------------------
-    t[P_WARP_ALG] = mi("WARP.ALG", "WAL", 0.0, ParamGroup::Global);
-    t[P_WARP_TIM] = mi("WARP.TIM", "WTM", 0.5, ParamGroup::Global);
-    t[P_WARP_DRV] = mi("WARP.DRV", "WDR", 0.2, ParamGroup::Global);
-    t[P_WARP_MIX] = mi("WARP.MIX", "WMX", 0.35, ParamGroup::Global);
+    // The master stage. `OUT.MIX` defaults to zero — a bypass — so the factory
+    // patch is the instrument and not a shaper nobody asked for.
+    t[P_OUT_ALG] = mi("OUT.ALG", "OAL", 0.0, ParamGroup::Global);
+    t[P_OUT_TIM] = mi("OUT.TIM", "OTM", 0.5, ParamGroup::Global);
+    t[P_OUT_DRV] = mi("OUT.DRV", "ODR", 0.2, ParamGroup::Global);
+    t[P_OUT_MIX] = mi("OUT.MIX", "OMX", 0.0, ParamGroup::Global);
     t[P_DLY_TIME] = mi("DLY.TIME", "DTM", 0.4, ParamGroup::Global);
     t[P_DLY_FB] = mi("DLY.FB", "DFB", 0.4, ParamGroup::Global);
     t[P_DLY_TONE] = mi("DLY.TONE", "DTN", 0.5, ParamGroup::Global);
@@ -386,6 +410,11 @@ const fn build() -> [ParamInfo; NUM_PARAMS] {
     t[P_RVB_DAMP] = mi("RVB.DAMP", "RDP", 0.5, ParamGroup::Global);
     t[P_RVB_MIX] = mi("RVB.MIX", "RMX", 0.0, ParamGroup::Global);
     t[P_MASTER] = mi("MASTER", "MST", 0.8, ParamGroup::Global);
+    t[P_DLY_SYNC] = mi("DLY.SYNC", "DSY", 0.0, ParamGroup::Global)
+        .with_kind(ParamKind::Discrete { count: BOOL_COUNT });
+    // 4/7 is the eighth note: twelve pulses of the twenty-four in a beat.
+    t[P_DLY_DIV] = mi("DLY.DIV", "DDV", 4.0 / 7.0, ParamGroup::Global)
+        .with_kind(ParamKind::Discrete { count: DIV_COUNT });
 
     t
 }

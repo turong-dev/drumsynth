@@ -11,7 +11,9 @@
 //! applies events between blocks, where the sequencer places its own triggers
 //! to the sample. The fourth pass is the one that hears the sequencer do that.
 
-use step_synth_engine::{MidiEvent, StepSynth, BLOCK, NUM_PARAMS, PARAMS, SAMPLE_RATE};
+use step_synth_engine::{
+    dsp::SendFx, MidiEvent, StepSynth, BLOCK, NUM_PARAMS, PARAMS, SAMPLE_RATE,
+};
 
 use crate::wav::append_block;
 
@@ -179,6 +181,9 @@ fn run(
 ) {
     let mut l = [0.0f32; BLOCK];
     let mut r = [0.0f32; BLOCK];
+    // Each pass gets a fresh bus, so a tail from one patch cannot bleed into
+    // the next.
+    let mut fx = SendFx::new();
     let mut next = 0usize;
     let mut clock = 0usize;
 
@@ -196,7 +201,7 @@ fn run(
             }
             next += 1;
         }
-        engine.process(&mut l, &mut r);
+        engine.process(&mut fx, &mut l, &mut r);
         append_block(out, &l, &r);
         clock += BLOCK;
     }
@@ -337,8 +342,17 @@ mod tests {
     /// drive and the clip after the filter is a limiter at unity. The shaper
     /// itself contributes nothing until `SHAPE.MIX` is raised.
     ///
+    /// Re-pinned again when the FX were wired in, for a reason worth stating
+    /// because it is not a sound: the engine now sums a wet bus onto the dry
+    /// one, and `-0.0 + 0.0` is `+0.0`. A silent voice emits `-0.0` — a
+    /// negative sample times a closed envelope — and this digest hashes raw
+    /// bits, so every silent sample moved. Nothing else moved: a render with
+    /// the delay, the reverb and the master shaper disabled produces this same
+    /// digest, which is also the proof that the FX contribute exactly nothing
+    /// at the factory patch.
+    ///
     /// Verified identical across 20 separate processes before each pin.
-    const DEMO_DIGEST: u64 = 0x8dc2_9595_dcc1_b069;
+    const DEMO_DIGEST: u64 = 0xd74b_4501_d815_e469;
 
     #[test]
     fn demo_render_is_unchanged() {
