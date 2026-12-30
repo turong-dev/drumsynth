@@ -357,7 +357,10 @@ where
 
 /// Pick the output device: substring match on `--out`, else BlackHole if
 /// installed, else the system default.
-fn resolve_output(host: &cpal::Host, out: &Option<String>) -> Result<cpal::Device, Box<dyn Error>> {
+pub(crate) fn resolve_output(
+    host: &cpal::Host,
+    out: &Option<String>,
+) -> Result<cpal::Device, Box<dyn Error>> {
     let devices: Vec<cpal::Device> = host.output_devices()?.collect();
     let names: Vec<String> = devices
         .iter()
@@ -401,7 +404,7 @@ fn resolve_output(host: &cpal::Host, out: &Option<String>) -> Result<cpal::Devic
 /// `multi_out` asks for at least [`MULTI_OUT_CHANNELS`] (8: 1 master stereo
 /// pair + 3 stereo aux pairs). When unset, any channel count is accepted —
 /// the stereo sum is written to channels 0/1 and the rest are zeroed.
-fn pick_48k_config(
+pub(crate) fn pick_48k_config(
     device: &cpal::Device,
     multi_out: bool,
 ) -> Result<cpal::SupportedStreamConfig, Box<dyn Error>> {

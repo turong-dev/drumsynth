@@ -432,7 +432,7 @@ pub(crate) enum Command {
     /// standalone mode on exit.
     #[cfg(feature = "live")]
     Lcxl3 {
-        /// Device to run. `drum` (the default) or `mi-drum`.
+        /// Device to run. `drum` (the default), `mi-drum` or `step-synth`.
         #[arg(value_name = "DEVICE", default_value = "drum")]
         device: String,
         /// Substring to match against output device names.

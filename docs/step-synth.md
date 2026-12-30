@@ -159,10 +159,15 @@ Knobs are the *what*; faders are the *how much / how long*.
 | row 1 | OSC1 FRQ | OSC2 FRQ | DETUNE | FM AMT | OSC1 WAVE | OSC2 WAVE | PIT.ENV | spare |
 | row 2 | CUTOFF | RESO | ENV AMT | DRIVE | LFO1 RATE | LFO1 DEPTH | LFO1 DST | LFO1 MODE |
 | row 3 | LFO2 RATE | LFO2 DEPTH | LFO2 DST | LFO2 MODE | SLOPE RATE | SLOPE DEPTH | SLOPE DST | GATE MODE |
-| faders | OSC1 LVL | OSC2 LVL | NOISE LVL | FLT ATT | FLT DEC | VCA ATT | VCA DEC | spare |
+| faders | OSC1 LVL | OSC2 LVL | NOISE LVL | FLT ATT | FLT DEC | VCA ATT | VCA DEC | PIT.DEC |
+| upper buttons | OSC1.WAV | OSC2.WAV | LFO1.DST | LFO1.MODE | LFO2.DST | LFO2.MODE | SLOPE.DST | GATE.MODE |
 
 Discrete rows: waves (4), LFO destinations (4), LFO modes (2), gate mode
-(2), pitch (73, ±36 semitones), ratchet (8).
+(2), pitch (73, ±36 semitones), ratchet (8). The upper buttons cycle the
+discrete synth settings one option per press, as a shortcut for the encoders.
+Holding Shift swaps the four shaper rows (`SHAPE.ALG · TIM · MIX · SRC`) into
+row 3 columns 5–8, where the slope encoders otherwise sit; the slope rows dim
+rather than disappear.
 
 ### Page 3 — FX and master
 
@@ -170,13 +175,18 @@ One column per section; the master fader at the end.
 
 | | 1 (OUT) | 2 (delay) | 3 (reverb) | 4 (clock) | 5–7 | 8 |
 |---|---|---|---|---|---|---|
-| knobs | ALG · TIM · DRV · MIX | TIME · FB · TONE · MIX | PRE · FB · DAMP · MIX | TEMPO · SWING · SRC · RATE · RESET · FREE | dark | — |
-| fader | OUT.MIX | DLY.MIX | RVB.MIX | — | — | **MASTER** |
+| knobs | ALG · TIM · DRV · MIX | TIME · FB · TONE · MIX | PRE · FB · DAMP · MIX | TEMPO · SWING · SRC | dark | — |
+| faders | OUT.MIX | DLY.MIX | RVB.MIX | FX.DRV | dark | **MASTER** |
+| upper buttons | DLY.SYNC | DLY.DIV | CLK.SRC | SEQ.RATE | SEQ.FREE | SEQ.RESET | — | — |
 
 Columns 5–7 are dark and reserved for Clouds and a second effect later.
 
 The clock section (column 4) is where the sequencer's globals live, since
-the sequencer page's 24 knobs and 8 faders are spoken for.
+the sequencer page's 24 knobs and 8 faders are spoken for. The six discrete
+clock and delay settings that do not fit the three-row encoder grid live on
+the upper button row, one option per press; `FX.DRV` takes the otherwise
+unused fader under column 4. On every page, Shift + lower button cycles that
+step's ratchet count 1–8.
 
 ### LEDs and readout
 
@@ -202,40 +212,41 @@ and generalises the driver over a small `Panel` trait (`title`, eight names
 for the row in hand, encoder LEDs, two button LED rows, readout for a touched
 control), so the existing drum surface keeps its tests.
 
-- **Three pages**, `Screen::Sequencer / Synth / Fx`. Page switching via
-  Page ▲/▼ or Track ◀/▶ (CC 103 / 102), which the wire layer decodes as
-  `Button::TrackLeft` / `Button::TrackRight`.
+- **Three pages**, `Page::Sequencer / Synth / Fx` in
+  `render/src/lcxl3/step_panel.rs`. Page switching via Page ▲/▼ or
+  Track ◀/▶ (CC 103 / 102), which the wire layer decodes as
+  `Button::TrackLeft` / `Button::TrackRight`. Play toggles
+  `MidiEvent::Start` / `Stop`.
 - **Static control maps**: `(page, row, column) → flat param index`, plus
   per-step addressing (`step_param(step, field)`). No table derivation: every
   knob means one thing on every page.
 - **Shadow of every parameter**, as in `Surface`: the driver is the only
   writer, so it renders from its own copy and the engine needs no reverse
   channel. Steps are addressed by NRPN like everything else, so the shadow
-  tracks the engine through the same `(group, index)` writes.
-- **LEDs**: group colours per page (as in `GROUP_COLOURS`); the playhead is
-  lit on both button rows; ratchet count is shown as LED brightness/colour
-  on the lower row when Shift is held.
+  tracks the engine through the same `(group, index)` writes. The playhead
+  is the one exception — it is published on an atomic by the audio thread.
+- **LEDs**: group colours per page (as in `GROUP_COLOURS`, with yellow for
+  `SEQ` and white for `GLOBAL`); the playhead is lit on both button rows;
+  ratchet count is shown as LED brightness/colour on the lower row when
+  Shift is held.
 - **Touch**: encoders anchor a turn in progress; faders have nothing to
-  anchor and are ignored. Touch on encoders arrives on Ch 15 with the
-  *relative* index (absolute + 64) while the rows are in relative mode —
+  anchor but still raise a readout. Touch on encoders arrives on Ch 15 with
+  the *relative* index (absolute + 64) while the rows are in relative mode —
   `wire::Control::from_touch_index` accepts both forms.
 - **Readout**: arrangement 1 (name + text value), not the default 4, because
-  relative encoders have no raw value to render.
+  relative encoders have no raw value to render. The controller's temporary
+  display targets are faders and encoders only (5–36), so a button-driven
+  parameter borrows its column's fader display.
 - **Repaint**: rate-limited as in `driver.rs` (10 ms, 12 sends per pass).
   A worst case is a title, eight names and up to forty LED writes; the input
   side has headroom (a fader sweep is ~100 messages and none were dropped),
   the output side is unmeasured.
 - **Shift** is a held control (Ch 7 CC 63), not a tap: it turns the lower
-  button row into ratchet selection while held.
+  button row into ratchet selection while held, and swaps the shaper rows
+  into the Synth page's last four row-3 encoders.
 
 ## Not yet built
 
-- The panel itself. `render/src/lcxl3/surface.rs` is the drum device's
-  table-derived surface; the step-synth panel is a separate state machine
-  with the fixed maps above, and it is not written yet.
-- `render lcxl3 step-synth` does not exist: the CLI only runs `drum` and
-  `mi-drum`. The host loop in `render/src/device.rs` is generic enough to
-  take an engine; the surface is the part that needs the new machine.
 - Per-step parameter locks (automation recording): `Record` is reserved.
   The storage model is per-step overrides for the synth section (~1 KB), and
   the base-vs-lock editing rule is the open UX question.

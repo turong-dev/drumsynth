@@ -48,8 +48,11 @@ use rtrb::Producer;
 
 use drum_engine::midi::MidiEvent;
 
-use super::surface::{Addr, Button, Input, Reading, Rgb, Surface, Title, COLUMNS, ENCODERS, ROWS};
+use super::panel::{Outcome as _, Panel};
+use super::surface::{Button, Input, Reading, Rgb, COLUMNS, ENCODERS};
 use super::wire::{self, Incoming};
+
+pub use super::panel::format_title;
 
 /// Substrings tried, in order, when no `--surface-port` is given.
 ///
@@ -203,8 +206,8 @@ impl Painted {
     }
 }
 
-/// A connected Launch Control XL 3 in DAW mode.
-pub struct Driver<const N: usize> {
+/// A connected Launch Control XL 3 in DAW mode, driving one `Panel`.
+pub struct Driver<P: Panel> {
     out: MidiOutputConnection,
     /// Whether the controller's fader pickup was asked for.
     fader_pickup: bool,
@@ -212,7 +215,7 @@ pub struct Driver<const N: usize> {
     mode: u8,
     /// Print every decoded message and the events it produced.
     trace: bool,
-    surface: Surface<N>,
+    panel: P,
     painted: Painted,
     /// Encoder row the screen's names are drawn from — the last row
     /// touched, so the screen follows the hand.
@@ -222,16 +225,21 @@ pub struct Driver<const N: usize> {
     started: Instant,
 }
 
-impl<const N: usize> Driver<N> {
-    /// Open the controller, put it in DAW mode, and configure the surface.
-    pub fn start(surface: Surface<N>, config: &Config) -> Result<Self, Box<dyn Error>> {
+impl<P> Driver<P>
+where
+    P: Panel,
+    P::Outcome: super::panel::Outcome<P::Addr>,
+{
+    /// Open the controller, put it in DAW mode, and configure the panel.
+    pub fn start(mut panel: P, config: &Config) -> Result<Self, Box<dyn Error>> {
         let out = open_output_port(config.port.as_deref())?;
+        panel.set_detent_lsb(config.detent_lsb);
         let mut driver = Driver {
             out,
             fader_pickup: config.fader_pickup,
             mode: config.mode,
             trace: config.trace,
-            surface,
+            panel,
             painted: Painted::unknown(),
             row: 0,
             last_render: Instant::now() - Duration::from_secs(1),
@@ -317,16 +325,13 @@ impl<const N: usize> Driver<N> {
     /// Returns `false` if the queue was full and an event was dropped,
     /// which the caller reports rather than hides.
     pub fn on_incoming(&mut self, msg: Incoming, events: &mut Producer<MidiEvent>) -> bool {
-        let now = self.now_ms();
-        let mut ok = true;
-
         // The device telling us the user changed mode. Anything but DAW
         // Control means the surface is no longer ours.
         if let Incoming::Mode(mode) = msg {
             if mode != wire::MODE_DAW_CONTROL {
                 self.enter_daw_mode();
             }
-            return ok;
+            return true;
         }
 
         // Keep the screen's eight names on the row the hand is on: the
@@ -351,11 +356,19 @@ impl<const N: usize> Driver<N> {
             if self.trace {
                 println!("    -> dropped: the surface has no use for it");
             }
-            return ok;
+            return true;
         };
-        let outcome = self.surface.handle(input, now);
+        self.on_input(input, events)
+    }
+
+    /// Feed one panel-level input — a decoded message, or host state such as
+    /// the step-synth's playhead — to the panel.
+    pub fn on_input(&mut self, input: Input, events: &mut Producer<MidiEvent>) -> bool {
+        let now = self.now_ms();
+        let mut ok = true;
+        let outcome = self.panel.handle(input, now);
         let mut emitted = 0;
-        for ev in outcome.events() {
+        outcome.for_each_event(|ev| {
             if self.trace {
                 println!("    -> {ev:?}");
             }
@@ -366,17 +379,16 @@ impl<const N: usize> Driver<N> {
                     println!("    -> QUEUE FULL, event dropped");
                 }
             }
-        }
+        });
         if self.trace && emitted == 0 {
-            // The surface took it and produced nothing: an address that
-            // does not resolve on the loaded machine, a column with no
-            // track behind it, or a button that only changes state.
+            // The panel took it and produced nothing: a dark control, or a
+            // button that only changes state.
             println!("    -> no engine event (unreachable address, or state only)");
         }
-        if outcome.repaint {
+        if outcome.repaint() {
             self.pending = true;
         }
-        if let Some(addr) = outcome.touched {
+        if let Some(addr) = outcome.touched() {
             self.show_readout(addr);
         }
         ok
@@ -385,11 +397,15 @@ impl<const N: usize> Driver<N> {
     /// Raise the per-control temporary display for the parameter a control
     /// just moved, so it reads `STRIP.CUT` and a value in the parameter's
     /// own terms rather than `CC 77` and a number out of 127.
-    fn show_readout(&mut self, addr: Addr) {
-        let Some(readout) = self.surface.readout(addr) else {
+    fn show_readout(&mut self, addr: P::Addr) {
+        let Some(readout) = self.panel.readout(addr) else {
             return;
         };
-        let Some(control) = self.control_for(addr) else {
+        let Some(control) = self
+            .panel
+            .control_for(addr)
+            .or_else(|| self.panel.readout_control(addr))
+        else {
             return;
         };
         let target = wire::display_target(control.index());
@@ -412,24 +428,6 @@ impl<const N: usize> Driver<N> {
         let _ = self.out.send(&wire::display_trigger(target));
     }
 
-    /// The physical control an address is currently under, if any — needed
-    /// to aim a per-control display at the right encoder.
-    fn control_for(&self, addr: Addr) -> Option<wire::Control> {
-        for row in 0..ROWS as u8 {
-            for column in 0..COLUMNS as u8 {
-                if self.surface.encoder_addr(row, column) == Some(addr) {
-                    return Some(wire::Control::Encoder { row, column });
-                }
-            }
-        }
-        for column in 0..COLUMNS as u8 {
-            if self.surface.fader_addr(column) == Some(addr) {
-                return Some(wire::Control::Fader { column });
-            }
-        }
-        None
-    }
-
     /// Send whatever part of the surface has changed, within the pass
     /// budget. Call it often; it rate-limits itself.
     pub fn render(&mut self) {
@@ -445,11 +443,11 @@ impl<const N: usize> Driver<N> {
         // Set when any text field changes, so the display is brought up
         // once at the end of the pass rather than once per field.
         let mut text_changed = false;
-        let encoder_leds = self.surface.encoder_leds();
-        let track_leds = self.surface.track_leds();
-        let group_leds = self.surface.group_leds();
-        let names = self.surface.encoder_names();
-        let title = format_title(self.surface.title(), self.row);
+        let encoder_leds = self.panel.encoder_leds();
+        let track_leds = self.panel.track_leds();
+        let group_leds = self.panel.group_leds();
+        let names = self.panel.encoder_names();
+        let title = format_title(self.panel.title(), self.row);
 
         // Title first, then names, then LEDs: if the budget runs out, the
         // half-painted surface should still say what state it is in.
@@ -536,9 +534,7 @@ impl<const N: usize> Driver<N> {
 
         self.pending = false;
     }
-}
 
-impl<const N: usize> Driver<N> {
     /// Bring the stationary display up, if this pass wrote any text.
     ///
     /// Costs one message and is skipped when nothing changed, so an idle
@@ -573,15 +569,10 @@ fn to_input(msg: Incoming) -> Option<Input> {
                 wire::Button::Group(c) => Button::Group(c),
                 wire::Button::PageUp => Button::PageUp,
                 wire::Button::PageDown => Button::PageDown,
-                // Decoded, and deliberately unused: the per-track surface has
-                // no transport or page-arrow behaviour, and the step-synth
-                // panel that does is not built yet. Dropping them here rather
-                // than in `wire` keeps the trace honest — the message is
-                // recognised, and the surface is what declined it.
-                wire::Button::TrackLeft
-                | wire::Button::TrackRight
-                | wire::Button::Play
-                | wire::Button::Record => return None,
+                wire::Button::TrackLeft => Button::TrackLeft,
+                wire::Button::TrackRight => Button::TrackRight,
+                wire::Button::Play => Button::Play,
+                wire::Button::Record => Button::Record,
             },
             down,
         },
@@ -593,33 +584,12 @@ fn to_input(msg: Incoming) -> Option<Input> {
             column,
             touched,
         },
-        Incoming::Touch { .. } | Incoming::Mode(_) => return None,
+        Incoming::Touch {
+            control: wire::Control::Fader { column },
+            touched,
+        } => Input::FaderTouch { column, touched },
+        Incoming::Mode(_) => return None,
     })
-}
-
-/// The screen's title line.
-///
-/// The state's own name plus the page, and — because the eight names below
-/// it are one row of three — which row they are. A modal UI that does not
-/// show its mode is a worse MIDI mapping, and on a group screen the row is
-/// part of the mode.
-fn format_title(title: Title, row: u8) -> String {
-    match title {
-        Title::Macros { page, pages } => {
-            if pages > 1 {
-                format!("MACRO {}/{} R{}", page + 1, pages, row + 1)
-            } else {
-                format!("MACRO R{}", row + 1)
-            }
-        }
-        Title::Group { group, page, pages } => {
-            if pages > 1 {
-                format!("{} {}/{} R{}", group.name(), page + 1, pages, row + 1)
-            } else {
-                format!("{} R{}", group.name(), row + 1)
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -780,6 +750,7 @@ pub fn interrupt_flag() -> Arc<AtomicBool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lcxl3::surface::{Surface, Title};
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -890,6 +861,48 @@ mod tests {
         assert!(
             !config.no_virtual_port,
             "a DAW must still be able to sequence the engine by default"
+        );
+    }
+
+    /// Every button the wire layer decodes must reach the panel with the
+    /// same identity — dropping transport or page-arrow buttons in `to_input`
+    /// was how the step-synth panel was left unreachable.
+    #[test]
+    fn every_decoded_button_reaches_the_panel() {
+        use crate::lcxl3::surface::Button as PanelButton;
+        use wire::Button as WireButton;
+
+        for (wire, panel) in [
+            (WireButton::Track(3), PanelButton::Track(3)),
+            (WireButton::Group(5), PanelButton::Group(5)),
+            (WireButton::PageUp, PanelButton::PageUp),
+            (WireButton::PageDown, PanelButton::PageDown),
+            (WireButton::TrackLeft, PanelButton::TrackLeft),
+            (WireButton::TrackRight, PanelButton::TrackRight),
+            (WireButton::Play, PanelButton::Play),
+            (WireButton::Record, PanelButton::Record),
+        ] {
+            let msg = Incoming::Button {
+                button: wire,
+                down: true,
+            };
+            assert_eq!(
+                to_input(msg),
+                Some(Input::Button {
+                    button: panel,
+                    down: true
+                })
+            );
+        }
+        assert_eq!(
+            to_input(Incoming::Touch {
+                control: wire::Control::Fader { column: 2 },
+                touched: true,
+            }),
+            Some(Input::FaderTouch {
+                column: 2,
+                touched: true
+            })
         );
     }
 

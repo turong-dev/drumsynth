@@ -123,8 +123,9 @@ pub const P_FLT_DEC: usize = 27;
 pub const P_VCA_ATT: usize = 28;
 /// VCA envelope decay — and, in gate mode, the release.
 pub const P_VCA_DEC: usize = 29;
-/// The eighth fader. Reserved: it is on the panel and has no function yet.
-pub const P_SPARE: usize = 30;
+/// Pitch envelope decay — how fast the pitch bend (set by [`P_PITCH_ENV`])
+/// falls back to the step's pitch. Independent of the filter envelope.
+pub const P_PITCH_DEC: usize = 30;
 
 /// First flat index of the synth section.
 pub const SYNTH_BASE: usize = 0;
@@ -356,8 +357,7 @@ const fn build() -> [ParamInfo; NUM_PARAMS] {
     t[P_FLT_DEC] = mi("FLT.DEC", "FDC", 0.4, ParamGroup::Env);
     t[P_VCA_ATT] = mi("VCA.ATT", "VAT", 0.0, ParamGroup::Amp);
     t[P_VCA_DEC] = mi("VCA.DEC", "VDC", 0.4, ParamGroup::Amp);
-    // P_SPARE stays `resv()`: on the panel, not in the address space.
-
+    t[P_PITCH_DEC] = mi("PIT.DEC", "PDC", 0.4, ParamGroup::Env);
     // --- synth: the oscillator-level shaper -----------------------------
     //
     // Appended after `DRIVE`, which is the group's first row and has to stay
@@ -497,18 +497,14 @@ mod tests {
     }
 
     #[test]
-    fn the_spare_fader_is_the_only_reserved_row() {
-        let mut reserved = [usize::MAX; 2];
+    fn there_are_no_reserved_rows_after_p_pitch_dec() {
         let mut n = 0;
-        for (i, info) in PARAMS.iter().enumerate() {
+        for info in PARAMS.iter() {
             if info.group as u8 == ParamGroup::Reserved as u8 {
-                reserved[n] = i;
                 n += 1;
             }
         }
-        assert_eq!(n, 1, "expected exactly one reserved row, found {n}");
-        assert_eq!(reserved[0], P_SPARE);
-        assert!(address_of(P_SPARE).is_none());
+        assert_eq!(n, 0, "expected no reserved rows, found {n}");
     }
 
     #[test]

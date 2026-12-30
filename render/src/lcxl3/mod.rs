@@ -205,3 +205,73 @@ where
     println!("\nleft DAW mode");
     Ok(())
 }
+
+/// Run the step-synth's fixed three-page panel against an already-running
+/// instrument.
+///
+/// Same loop as [`run_surface`], with one extra input: the audio thread
+/// publishes the sequencer's playhead through `playhead`, and this loop turns
+/// changes into [`Input::Playhead`] so the button LEDs follow the sequence.
+/// The playhead is the one piece of engine state that is not a parameter and
+/// has no MIDI representation — it cannot come back over the wire.
+pub fn run_step_surface(
+    config: &Config,
+    params: &[f32; step_synth_engine::NUM_PARAMS],
+    playhead: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    mut events: rtrb::Producer<step_synth_engine::MidiEvent>,
+    errors: &std::sync::mpsc::Receiver<cpal::StreamError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::Ordering;
+
+    let panel = step_panel::StepPanel::new(params);
+    let mut driver = Driver::start(panel, config)?;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _input = driver::open_input(config.port.as_deref(), config.trace, move |msg| {
+        let _ = tx.send(msg);
+    })?;
+
+    println!();
+    println!("Launch Control XL 3 in DAW mode — step-synth.");
+    println!("  page up/down or track ◀/▶  SEQ / SYNTH / FX");
+    println!("  SEQ: upper buttons enable, lower buttons solo; shift + lower = ratchet 1–8");
+    println!("  SYNTH / FX: lower buttons step through ratchet 1–8 while shift is held");
+    println!("  upper buttons on SYNTH / FX cycle discrete settings");
+    println!("  shift + SYNTH row 3 cols 5–8: the oscillator-level shaper rows");
+    println!("  encoders, faders      the parameters on the current page");
+    println!("  play                  start / stop the sequencer");
+    println!("ctrl-c to stop and return the controller to standalone mode");
+    println!();
+
+    let running = driver::interrupt_flag();
+    let mut dropped = 0usize;
+    let mut last_playhead = playhead.load(Ordering::Relaxed);
+    while running.load(Ordering::Relaxed) {
+        if let Ok(e) = errors.try_recv() {
+            driver.shutdown();
+            eprintln!("stream error: {e}");
+            return Err("audio stream failed".into());
+        }
+        let step = playhead.load(Ordering::Relaxed);
+        if step != last_playhead {
+            last_playhead = step;
+            if !driver.on_input(surface::Input::Playhead(step), &mut events) {
+                dropped += 1;
+            }
+        }
+        while let Ok(msg) = rx.try_recv() {
+            if !driver.on_incoming(msg, &mut events) {
+                dropped += 1;
+            }
+        }
+        driver.render();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    driver.shutdown();
+    if dropped > 0 {
+        eprintln!("warning: {dropped} surface event(s) dropped — engine queue full");
+    }
+    println!("\nleft DAW mode");
+    Ok(())
+}

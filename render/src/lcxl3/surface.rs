@@ -180,6 +180,16 @@ pub enum Title {
         /// Total pages, at least 1.
         pages: u8,
     },
+    /// A named page on a device with fixed pages rather than a track/group
+    /// hierarchy — the step-synth's `SEQ` / `SYNTH` / `FX`.
+    Named {
+        /// Short name for the title line.
+        name: &'static str,
+        /// 0-based page.
+        page: u8,
+        /// Total pages, at least 1.
+        pages: u8,
+    },
 }
 
 /// A record of a group button that is currently down.
@@ -253,7 +263,7 @@ impl Rgb {
     /// An unlit LED.
     pub const DARK: Rgb = Rgb { r: 0, g: 0, b: 0 };
 
-    const fn new(r: u8, g: u8, b: u8) -> Rgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Rgb {
         Rgb { r, g, b }
     }
 
@@ -261,11 +271,23 @@ impl Rgb {
     /// control shows what it *would* be without competing with the active
     /// one.
     pub const fn scaled(self, num: u8, den: u8) -> Rgb {
+        // 7-bit × 7-bit overflows u8 before the division; the ratchet LEDs
+        // scale a bright colour by up to 36/35, which is well past 255.
         Rgb {
-            r: (self.r * num) / den,
-            g: (self.g * num) / den,
-            b: (self.b * num) / den,
+            r: scale7(self.r, num, den),
+            g: scale7(self.g, num, den),
+            b: scale7(self.b, num, den),
         }
+    }
+}
+
+/// Scale one 7-bit component and clamp it back into the SysEx's 7-bit range.
+const fn scale7(component: u8, num: u8, den: u8) -> u8 {
+    let scaled = component as u16 * num as u16 / den as u16;
+    if scaled > 127 {
+        127
+    } else {
+        scaled as u8
     }
 }
 
@@ -309,6 +331,14 @@ pub enum Button {
     PageUp,
     /// Page ▼.
     PageDown,
+    /// Track ◀ ("Settings" left).
+    TrackLeft,
+    /// Track ▶ ("Settings" right).
+    TrackRight,
+    /// Play ▶.
+    Play,
+    /// Record ●.
+    Record,
 }
 
 /// One thing that happened on the surface.
@@ -354,6 +384,22 @@ pub enum Input {
         /// `true` on touch.
         touched: bool,
     },
+    /// A fader was touched or released.
+    ///
+    /// Nothing to anchor (a fader is absolute), but touching it raises its
+    /// per-control readout on a panel with no printed labels.
+    FaderTouch {
+        /// 0 (left) to 7.
+        column: u8,
+        /// `true` on touch.
+        touched: bool,
+    },
+    /// The engine's sequencer playhead moved to `step` (`0..8`).
+    ///
+    /// Only the step-synth panel uses this, to light the current step on both
+    /// button rows. It is reported outward by the host loop as an atomic; no
+    /// MIDI message carries the internal clock's position.
+    Playhead(usize),
 }
 
 /// What an input produced.
@@ -536,6 +582,10 @@ impl<const N: usize> Surface<N> {
                 }
                 Outcome::EMPTY
             }
+            // The per-track surface has no transport, fader-touch or playhead
+            // behaviour. They are decoded and dropped here, rather than in
+            // `wire`, so `--trace` still shows the message arriving.
+            Input::FaderTouch { .. } | Input::Playhead(_) => Outcome::EMPTY,
         }
     }
 
@@ -687,6 +737,8 @@ impl<const N: usize> Surface<N> {
                     out.repaint = true;
                 }
             }
+            // Dropped by `handle` before dispatch; listed here for exhaustiveness.
+            Button::TrackLeft | Button::TrackRight | Button::Play | Button::Record => {}
         }
         out
     }
@@ -1137,6 +1189,14 @@ mod tests {
     use drum_engine::{DeviceEngine, DeviceModel, DrumEngine, SlotId};
 
     const PARAMS: usize = NUM_PARAMS;
+
+    #[test]
+    fn rgb_scaling_stays_in_range_at_full_brightness() {
+        // LED brightness for a discrete setting scales a 127 component by
+        // up to 36/35; doing that in u8 overflowed before the division.
+        assert_eq!(Rgb::new(127, 90, 40).scaled(36, 35), Rgb::new(127, 92, 41));
+        assert_eq!(Rgb::new(127, 127, 127).scaled(1, 5), Rgb::new(25, 25, 25));
+    }
 
     /// A surface over the drum device, with the kit a fresh `DrumEngine`
     /// loads — so a test can drive both and compare.

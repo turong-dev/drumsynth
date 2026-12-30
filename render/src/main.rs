@@ -50,11 +50,11 @@ mod device;
 #[cfg(feature = "live")]
 mod lcxl3;
 #[cfg(feature = "live")]
-mod step_synth_device;
-#[cfg(feature = "live")]
 mod monitor;
 #[cfg(feature = "live")]
 mod slack;
+#[cfg(feature = "live")]
+mod step_synth_device;
 
 use cheatsheet::generate_cheatsheet;
 use cli::{CheatsheetFormat, Cli, Command, MachineArg};
@@ -507,11 +507,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mi_drum_engine::seed_random(mi_drum_engine::DEFAULT_RANDOM_SEED);
                 device::run(render::mi_drum_in_place(), &out, &port, list, multi_out)?
             }
-            "step-synth" => {
-                step_synth_device::run(&out, &port, list)?
-            }
+            "step-synth" => step_synth_device::run(&out, &port, list)?,
             other => {
-                return Err(format!("unknown device '{other}'. available: drum, mi-drum, step-synth").into())
+                return Err(format!(
+                    "unknown device '{other}'. available: drum, mi-drum, step-synth"
+                )
+                .into())
             }
         },
 
@@ -580,10 +581,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Some(config),
                     )?
                 }
+                "step-synth" => step_synth_device::run_with_surface(&config, &out, &port)?,
                 other => {
-                    return Err(
-                        format!("unknown device '{other}'. available: drum, mi-drum").into(),
+                    return Err(format!(
+                        "unknown device '{other}'. available: drum, mi-drum, step-synth"
                     )
+                    .into())
                 }
             }
         }

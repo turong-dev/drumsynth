@@ -283,10 +283,12 @@ Decisions worth recording here because they depart from the drum devices:
   a 10 s watchdog.
 - **The master bus has a one-input shaper** (`OUT.*`), distinct from the
   voice's two-input shaper (`SHAPE.*`). A bus has no second signal to offer.
-- **The panel is not written yet.** `render/src/lcxl3/surface.rs` is the
-  drum device's table-derived surface; the step-synth panel is a separate
-  state machine with the fixed maps in `docs/step-synth.md`, and
-  `render lcxl3` does not accept `step-synth` yet.
+- **The panel is a separate state machine.**
+  `render/src/lcxl3/panel.rs` generalises `driver.rs` over both instruments;
+  `render/src/lcxl3/step_panel.rs` implements the fixed maps in
+  `docs/step-synth.md`, and `render lcxl3 step-synth` runs it. The playhead
+  is the one piece of state the panel needs that is not a parameter and has
+  no MIDI representation, so the audio thread publishes it on an atomic.
 
 ## Mutable Instruments integration
 

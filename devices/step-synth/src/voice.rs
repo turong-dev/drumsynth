@@ -50,8 +50,8 @@ use crate::params::{
     NUM_PARAMS, P_CUTOFF, P_DETUNE, P_DRIVE, P_ENV_AMT, P_FLT_ATT, P_FLT_DEC, P_FM_AMT,
     P_GATE_MODE, P_LFO1_DEP, P_LFO1_DST, P_LFO1_MODE, P_LFO1_RATE, P_LFO2_DEP, P_LFO2_DST,
     P_LFO2_MODE, P_LFO2_RATE, P_NOISE_LVL, P_OSC1_FRQ, P_OSC1_LVL, P_OSC1_WAV, P_OSC2_FRQ,
-    P_OSC2_LVL, P_OSC2_WAV, P_PITCH_ENV, P_RESO, P_SHAPE_ALG, P_SHAPE_MIX, P_SHAPE_SRC,
-    P_SHAPE_TIM, P_SLP_DEP, P_SLP_DST, P_SLP_RATE, P_VCA_ATT, P_VCA_DEC,
+    P_OSC2_LVL, P_OSC2_WAV, P_PITCH_DEC, P_PITCH_ENV, P_RESO, P_SHAPE_ALG, P_SHAPE_MIX,
+    P_SHAPE_SRC, P_SHAPE_TIM, P_SLP_DEP, P_SLP_DST, P_SLP_RATE, P_VCA_ATT, P_VCA_DEC,
 };
 
 /// Watchdog on a gated hold, in seconds.
@@ -431,6 +431,7 @@ pub struct Voice {
     filter: Svf,
     flt_env: AhdEnv,
     vca_env: AhdEnv,
+    pitch_env: AhdEnv,
 
     /// The note's pitch offset in semitones, set by the last trigger.
     pitch_semis: f32,
@@ -484,6 +485,7 @@ impl Voice {
             filter: Svf::new(SvfMode::Lp),
             flt_env: AhdEnv::new(),
             vca_env: AhdEnv::new(),
+            pitch_env: AhdEnv::new(),
             pitch_semis: 0.0,
         }
     }
@@ -550,6 +552,10 @@ impl Voice {
             .set_params(attack_s(p[P_FLT_ATT]), 0.0, decay_s(p[P_FLT_DEC]));
         self.vca_env
             .set_params(attack_s(p[P_VCA_ATT]), 0.0, decay_s(p[P_VCA_DEC]));
+        // Pitch envelope: one-shot decay (no hold, no gate) so the pitch bend
+        // set by PIT.ENV falls back to the step's pitch on its own schedule.
+        self.pitch_env.set_hold_mode(HoldMode::Timed);
+        self.pitch_env.set_params(0.0, 0.0, decay_s(p[P_PITCH_DEC]));
 
         // Modulators. Depth and destination are kept here rather than handed
         // to `Lfo`, whose `ModDest` vocabulary belongs to the drum strip.
@@ -587,6 +593,7 @@ impl Voice {
         self.osc2.reset_phase();
         self.flt_env.trigger(velocity);
         self.vca_env.trigger(velocity);
+        self.pitch_env.trigger(1.0);
         // Both LFO modes are told about the gate; a free-running one ignores
         // it and a reset one restarts, which is the whole of the difference
         // between them.
@@ -606,6 +613,7 @@ impl Voice {
     pub fn reset(&mut self) {
         self.flt_env.reset();
         self.vca_env.reset();
+        self.pitch_env.reset();
         self.filter.reset();
         self.shaper.reset();
         self.osc1.reset_phase();
@@ -667,10 +675,11 @@ impl Voice {
     pub fn tick(&mut self) -> f32 {
         let env_f = self.flt_env.tick();
         let env_a = self.vca_env.tick();
+        let env_p = self.pitch_env.tick();
 
-        // Pitch: the step's semitones, plus the pitch envelope (which is the
-        // filter envelope scaled), plus whatever the modulators asked for.
-        let semis = self.pitch_semis + self.pitch_env_semis * env_f + self.mod_pitch_semis;
+        // Pitch: the step's semitones, plus the pitch envelope (its own
+        // decay, scaled by PIT.ENV), plus whatever the modulators asked for.
+        let semis = self.pitch_semis + self.pitch_env_semis * env_p + self.mod_pitch_semis;
         let ratio = fast::semitone_ratio(semis);
 
         self.osc1.set_freq(self.osc1_hz * ratio);

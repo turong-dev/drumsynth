@@ -31,7 +31,9 @@ use device_core::topology::Topology;
 use drum_engine::machines::{MachineId, ParamGroup, ParamKind, NUM_PARAMS as DRUM_PARAMS};
 use drum_engine::DeviceModel;
 use mi_drum_engine::{MiMachineId, NUM_PARAMS as MI_PARAMS};
-use step_synth_engine::{default_params as step_default_params, NUM_PARAMS as STEP_PARAMS, PARAMS as STEP_PARAM_TABLE};
+use step_synth_engine::{
+    default_params as step_default_params, NUM_PARAMS as STEP_PARAMS, PARAMS as STEP_PARAM_TABLE,
+};
 
 use crate::mermaid;
 
