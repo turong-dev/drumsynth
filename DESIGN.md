@@ -625,9 +625,11 @@ clip. Three things about that are decisions rather than consequences:
 
 - The master shaper is an **insert**, not a parallel path: the FX are fed the
   shaped signal, so a delay repeats what the bus sounds like.
-- There is **one** clip, at the end. The drum engine clips the wet bus as well
-  because it has an FX-bus drive to clip into; this device has no such row, so
-  a second clip would be a safety net for a control that does not exist.
+- The wet bus **is** clipped before it joins the dry signal, unconditionally,
+  as the drum engine does. `FX.DRV` maps `0..1` onto 1..4x of gain into that
+  clip; zero is unity gain (the drum engine's default drive), so appending the
+  row changes no patch, and clipping is not gated on `drive > 1` because that
+  would put a discontinuity under the knob at its first step.
 - `is_active()` reports the **instrument**, not the voice: the voice, or a wet
   bus that carried signal above -140 dB in the last block. A caller that stops
   rendering on `is_active` would otherwise cut every tail off.
@@ -665,6 +667,7 @@ means two things in two modes is a row a control surface cannot draw.
 | step-synth shaper | the two-input `core::dsp::shaper` is a voice stage at oscillator level; the master bus gets a one-input stage instead |
 | step-synth FX | caller-owned `&mut SendFx`; the engine owns no delay or reverb, so it stays unsafe-free and small |
 | step-synth delay sync | follows the active clock; the division halves until it fits the half-second line |
+| step-synth FX-bus drive | `FX.DRV` maps 0..1 onto 1..4x into the wet bus's unconditional soft clip, matching the drum engine; zero is unity |
 | Note-off | routed end to end; `Slot::release` is a no-op for one-shots |
 | Sin table | mandatory, `fast::sin_turns` |
 | Sample-accurate triggers | built via `TimedQueue` + `schedule_midi` |

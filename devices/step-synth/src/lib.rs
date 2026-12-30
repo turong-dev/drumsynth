@@ -71,8 +71,8 @@ use device_core::dsp::fx::reverb::MAX_PREDELAY_S;
 use device_core::dsp::{SendFx, WaveShaper};
 use device_core::params::resolve;
 use params::{
-    P_DLY_FB, P_DLY_MIX, P_DLY_SYNC, P_DLY_TIME, P_DLY_TONE, P_MASTER, P_OUT_ALG, P_OUT_DRV,
-    P_OUT_MIX, P_OUT_TIM, P_RESET, P_RVB_DAMP, P_RVB_FB, P_RVB_MIX, P_RVB_PRE,
+    P_DLY_FB, P_DLY_MIX, P_DLY_SYNC, P_DLY_TIME, P_DLY_TONE, P_FX_DRV, P_MASTER, P_OUT_ALG,
+    P_OUT_DRV, P_OUT_MIX, P_OUT_TIM, P_RESET, P_RVB_DAMP, P_RVB_FB, P_RVB_MIX, P_RVB_PRE,
 };
 use seq::{div_pulses, external, synced_delay_s};
 
@@ -96,6 +96,18 @@ fn delay_tone_hz(v: f32) -> f32 {
 /// Reverb damping from a `0..1` knob: 200 Hz – 16 kHz, logarithmic.
 fn reverb_damp_hz(v: f32) -> f32 {
     200.0 * libm::powf(80.0, v.clamp(0.0, 1.0))
+}
+
+/// The top of the FX-bus drive range.
+///
+/// Four, because `soft_clip` clamps its input at ±3: a wet peak of 0.75 is
+/// already at full scale there, so more travel than that would be a knob that
+/// stops doing anything.
+const FX_DRIVE_MAX: f32 = 4.0;
+
+/// FX-bus drive from a `0..1` knob: unity at zero, [`FX_DRIVE_MAX`] at full.
+fn fx_drive(v: f32) -> f32 {
+    1.0 + (FX_DRIVE_MAX - 1.0) * v.clamp(0.0, 1.0)
 }
 
 /// The instrument.
@@ -265,6 +277,10 @@ impl StepSynth {
             reverb_damp_hz(p[P_RVB_DAMP]),
             p[P_RVB_MIX].clamp(0.0, 1.0),
         );
+        // The bus's own drive, which `process` reads back: the engine owns
+        // every FX parameter, including this one, so a caller that set
+        // `fx.drive` by hand sees it overwritten on the next control pass.
+        fx.drive = fx_drive(p[P_FX_DRV]);
     }
 
     /// Render one block of stereo into the caller's FX bus.
@@ -306,13 +322,25 @@ impl StepSynth {
         fx.reverb
             .process_block(&mono, &mono, &mut wet_l, &mut wet_r);
 
+        // The wet bus is driven and clipped before it joins the dry signal,
+        // as the drum engine does. `FX.DRV` at zero is unity gain into the
+        // clip, not a bypass of it: clipping is a property of having an FX
+        // bus, and gating it on `drive > 1.0` would put a discontinuity under
+        // the knob at the first step off zero.
+        let drive = fx.drive;
+
         let mut wet_peak = 0.0f32;
         for i in 0..BLOCK {
+            // Tail detection reads the bus before the clip: the question is
+            // whether the FX are still producing signal, not how loud it is.
             let wl = if wet_l[i] < 0.0 { -wet_l[i] } else { wet_l[i] };
             let wr = if wet_r[i] < 0.0 { -wet_r[i] } else { wet_r[i] };
             wet_peak = wet_peak.max(wl).max(wr);
-            out_l[i] = dsp::fast::soft_clip((mono[i] + wet_l[i]) * master);
-            out_r[i] = dsp::fast::soft_clip((mono[i] + wet_r[i]) * master);
+
+            let wet_l_out = dsp::fast::soft_clip(wet_l[i] * drive);
+            let wet_r_out = dsp::fast::soft_clip(wet_r[i] * drive);
+            out_l[i] = dsp::fast::soft_clip((mono[i] + wet_l_out) * master);
+            out_r[i] = dsp::fast::soft_clip((mono[i] + wet_r_out) * master);
         }
         self.tail_active = wet_peak > TAIL_FLOOR;
     }
@@ -825,20 +853,124 @@ mod tests {
         let mut dry = StepSynth::new();
         let mut wet = StepSynth::new();
         wet.set_param(P_OUT_MIX, 1.0);
-        let mut fx = SendFx::new();
+        let mut dry_fx = SendFx::new();
+        let mut wet_fx = SendFx::new();
         let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
 
         dry.trigger(0.0, 1.0);
         wet.trigger(0.0, 1.0);
         let mut differs = false;
         for _ in 0..100 {
-            dry.process(&mut fx, &mut l, &mut r);
+            dry.process(&mut dry_fx, &mut l, &mut r);
             let a = l;
-            wet.process(&mut fx, &mut l, &mut r);
+            wet.process(&mut wet_fx, &mut l, &mut r);
             if a != l {
                 differs = true;
             }
         }
         assert!(differs, "the master shaper at full mix changed nothing");
+    }
+
+    #[test]
+    fn the_fx_drive_row_maps_onto_the_bus() {
+        // The mapping, pinned: unity at zero, four times at full — which is
+        // where `soft_clip`'s ±3 input clamp makes more travel pointless.
+        let mut s = StepSynth::new();
+        let mut fx = SendFx::new();
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+
+        s.process(&mut fx, &mut l, &mut r);
+        assert_eq!(fx.drive, 1.0, "the default row left the bus off unity");
+
+        s.set_param(P_FX_DRV, 1.0);
+        s.process(&mut fx, &mut l, &mut r);
+        assert_eq!(fx.drive, FX_DRIVE_MAX, "a full row missed the top");
+    }
+
+    #[test]
+    fn the_fx_drive_saturates_the_wet_bus() {
+        let patch = |drive: f32| {
+            let mut s = StepSynth::new();
+            s.set_param(P_DLY_MIX, 0.9);
+            s.set_param(P_RVB_MIX, 0.9);
+            s.set_param(P_FX_DRV, drive);
+            s
+        };
+        let mut clean_fx = SendFx::new();
+        let mut driven_fx = SendFx::new();
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+
+        let mut clean = patch(0.0);
+        let mut driven = patch(1.0);
+        clean.trigger(0.0, 1.0);
+        driven.trigger(0.0, 1.0);
+        let mut differs = false;
+        for _ in 0..200 {
+            clean.process(&mut clean_fx, &mut l, &mut r);
+            let a = l;
+            driven.process(&mut driven_fx, &mut l, &mut r);
+            if a != l {
+                differs = true;
+            }
+        }
+        assert!(differs, "driving the wet bus changed nothing");
+    }
+
+    #[test]
+    fn the_fx_drive_has_no_step_at_its_first_turn() {
+        // The wet bus is clipped whether or not the row moved. If clipping
+        // were gated on `drive > 1`, the first step off zero would jump by the
+        // clip's whole colouring at full-scale wet — an audible click under
+        // the knob. A tiny turn must move the output only a tiny amount.
+        let render = |drive: f32| -> [f32; BLOCK] {
+            let mut s = StepSynth::new();
+            s.set_param(P_DLY_MIX, 0.9);
+            s.set_param(P_RVB_MIX, 0.9);
+            s.set_param(P_FX_DRV, drive);
+            s.trigger(0.0, 1.0);
+            let mut fx = SendFx::new();
+            let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+            for _ in 0..100 {
+                s.process(&mut fx, &mut l, &mut r);
+            }
+            l
+        };
+
+        let still = render(0.0);
+        let nudged = render(0.001);
+        let diff = still
+            .iter()
+            .zip(nudged.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max(libm::fabsf(a - b)));
+        assert!(diff < 0.02, "a hair of drive moved the bus by {diff}");
+    }
+
+    #[test]
+    fn a_driven_bus_stays_bounded() {
+        // Everything the FX can be asked for at once, driven hard, with a note
+        // behind it.
+        let mut s = StepSynth::new();
+        for idx in [P_DLY_MIX, P_DLY_FB, P_RVB_MIX, P_RVB_FB, P_FX_DRV, P_MASTER] {
+            s.set_param(idx, 1.0);
+        }
+        let mut fx = SendFx::new();
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+
+        s.trigger(0.0, 1.0);
+        let mut peak = 0.0f32;
+        for _ in 0..(SAMPLE_RATE as usize / BLOCK) {
+            s.process(&mut fx, &mut l, &mut r);
+            for &x in l.iter() {
+                assert!(x.is_finite(), "non-finite sample");
+                peak = peak.max(libm::fabsf(x));
+            }
+        }
+        // `soft_clip` overshoots by ~2 ulp at its ±3 clamp, which is -200 dB and
+        // converts to exactly full scale in 24 bits rather than wrapping — the
+        // same tolerance mi-drum's bound uses.
+        assert!(
+            peak <= 1.0 + 4.0 * 1.19e-7,
+            "a driven bus escaped unity: {peak}"
+        );
     }
 }

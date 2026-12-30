@@ -23,7 +23,7 @@
 //! | synth   | `0..=34`     | `VOICE` / `FILTER` / `SHAPER` / `LFO` / `ENV` / `AMP` |
 //! | steps   | `35..=90`    | `SEQ` |
 //! | clock   | `91..=96`    | `GLOBAL` |
-//! | effects | `97..=111`   | `GLOBAL` |
+//! | effects | `97..=112`   | `GLOBAL` |
 //!
 //! The synth section is ordered the way the control surface is: the three
 //! encoder rows first, then the faders, then the oscillator-level shaper. The
@@ -49,7 +49,7 @@ use device_core::params::{mi, resv, ParamGroup, ParamId, ParamInfo, ParamKind};
 /// ceiling the shared track machinery assumes; this device keeps its own
 /// array and is not bound by it, but staying inside the same order of
 /// magnitude keeps the linear `resolve` scan cheap.
-pub const NUM_PARAMS: usize = 112;
+pub const NUM_PARAMS: usize = 113;
 
 // ---------------------------------------------------------------------------
 // Synth section — the 24 encoders, then the 8 faders
@@ -261,9 +261,17 @@ pub const P_DLY_SYNC: usize = FX_BASE + 13;
 /// Delay division, in MIDI-clock pulses, when `DLY.SYNC` is on. Inert
 /// otherwise — `DLY.TIME` is the free time.
 pub const P_DLY_DIV: usize = FX_BASE + 14;
+/// FX-bus drive: how hard the wet sum — delay and reverb together — is pushed
+/// into its soft clip before it joins the dry signal.
+///
+/// Zero is unity gain into that clip (the drum engine's default drive), and
+/// full is four times. The wet bus is always clipped, as the drum engine
+/// clips it; appending the row at zero therefore changes no patch, and the
+/// knob has no discontinuity at its first step.
+pub const P_FX_DRV: usize = FX_BASE + 15;
 
 /// One past the last effects parameter.
-pub const FX_END: usize = FX_BASE + 15;
+pub const FX_END: usize = FX_BASE + 16;
 
 // The table must be exactly as long as the constants above say it is.
 const _: () = assert!(FX_END == NUM_PARAMS);
@@ -415,6 +423,7 @@ const fn build() -> [ParamInfo; NUM_PARAMS] {
     // 4/7 is the eighth note: twelve pulses of the twenty-four in a beat.
     t[P_DLY_DIV] = mi("DLY.DIV", "DDV", 4.0 / 7.0, ParamGroup::Global)
         .with_kind(ParamKind::Discrete { count: DIV_COUNT });
+    t[P_FX_DRV] = mi("FX.DRV", "FDR", 0.0, ParamGroup::Global);
 
     t
 }
@@ -591,6 +600,36 @@ mod tests {
         for flat in [P_SHAPE_ALG, P_SHAPE_TIM, P_SHAPE_MIX, P_SHAPE_SRC] {
             assert_eq!(PARAMS[flat].group, ParamGroup::Shaper);
         }
+    }
+
+    #[test]
+    fn the_fx_rows_keep_their_addresses() {
+        // Global indices are wire ABI. The four `OUT.*` rows reused the old
+        // `WARP.*` addresses in place; sync and the bus drive were appended.
+        let expected = [
+            (P_OUT_ALG, 6),
+            (P_OUT_TIM, 7),
+            (P_OUT_DRV, 8),
+            (P_OUT_MIX, 9),
+            (P_DLY_TIME, 10),
+            (P_DLY_FB, 11),
+            (P_DLY_TONE, 12),
+            (P_DLY_MIX, 13),
+            (P_RVB_PRE, 14),
+            (P_RVB_FB, 15),
+            (P_RVB_DAMP, 16),
+            (P_RVB_MIX, 17),
+            (P_MASTER, 18),
+            (P_DLY_SYNC, 19),
+            (P_DLY_DIV, 20),
+            (P_FX_DRV, 21),
+        ];
+        for (flat, index) in expected {
+            let id = address_of(flat).expect("FX row has no address");
+            assert_eq!(id.group, ParamGroup::Global);
+            assert_eq!(id.index as usize, index, "{}", PARAMS[flat].name);
+        }
+        assert_eq!(FX_END, NUM_PARAMS);
     }
 
     #[test]
