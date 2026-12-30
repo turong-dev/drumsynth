@@ -254,6 +254,40 @@ comes through shared traits.
 Static dispatch via the `Slot` trait; `Track<S, N>` monomorphizes. No trait
 objects, no allocation.
 
+### Step-synth instrument
+
+A third device, alongside `drum` and `mi-drum`, and the first that is not a
+drum machine: one voice, one parameter table for the whole instrument, and an
+internal 8-step sequencer with a clock and an effects section. The full
+specification, including the control-surface layout, lives in
+`docs/step-synth.md`.
+
+Decisions worth recording here because they depart from the drum devices:
+
+- **One table, not tracks.** The drum devices resolve `(group, index)` against
+  the machine loaded on the track the MIDI channel selects. This instrument
+  has one voice and its parameters are not all the voice's — steps, clock and
+  effects belong to the device — so it keeps a single table covering
+  everything and dispatches on the flat index. `ParamRoute` is not used.
+- **The sequencer is internal**, not external. `DESIGN.md` records
+  "Sequencer: external" as settled for the drum devices; that stays true for
+  them. The step-synth owns its steps, clock (internal or external MIDI
+  clock, 24 PPQN) and transport, and speaks `Start`/`Continue`/`Stop`/
+  `Clock` where the drum devices ignore them.
+- **`ParamGroup::Seq = 8`** is appended for the step rows. It is deliberately
+  not in `ParamGroup::ADDRESSABLE`, which is the eight group buttons of a
+  per-track surface; a device with a sequencer addresses its steps by index.
+- **The voice has a release with a length**, which the drum devices do not
+  (issue #4). `GATE.MODE` switches the amp between a one-shot gesture and a
+  gate held for the step's length, with the decay parameter as the release and
+  a 10 s watchdog.
+- **The master bus has a one-input shaper** (`OUT.*`), distinct from the
+  voice's two-input shaper (`SHAPE.*`). A bus has no second signal to offer.
+- **The panel is not written yet.** `render/src/lcxl3/surface.rs` is the
+  drum device's table-derived surface; the step-synth panel is a separate
+  state machine with the fixed maps in `docs/step-synth.md`, and
+  `render lcxl3` does not accept `step-synth` yet.
+
 ## Mutable Instruments integration
 
 - Vendored into `mi-dsp/vendor/`, not submodules.
