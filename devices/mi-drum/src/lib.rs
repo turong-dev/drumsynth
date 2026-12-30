@@ -1003,8 +1003,8 @@ pub struct MiSlot {
     /// This was `warps::Modulator` until it was measured: 82,183 cycles per
     /// track per block at the shipped default algorithm, against a budget of
     /// 400,000 for the whole engine. `core::dsp::shaper` does the same job
-    /// through antiderivative antialiasing instead of 6x oversampling, in 72
-    /// bytes against 4,112 and roughly a tenth of the cycles. See
+    /// through antiderivative antialiasing instead of 6x oversampling, in 96
+    /// bytes on the host against 4,112 and roughly a tenth of the cycles. See
     /// `docs/warps-vendoring.md` for the measurements and for what was given
     /// up with it.
     shaper: Shaper,

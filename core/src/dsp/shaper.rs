@@ -260,6 +260,21 @@ pub struct Shaper {
     /// Input gain into the saturators, derived from `drive` at control rate.
     drive_gain: f32,
 
+    // Everything below is derived from the three above by [`Self::derive`],
+    // at control rate, so neither the block path nor the per-sample one
+    // recomputes it. `fade_m`/`fade_c` are the two table lookups that made a
+    // one-sample `process_dual` call cost more than the sample it shaped.
+    /// How many times the folder wraps, from `timbre`.
+    fold_depth: f32,
+    /// Diode ring input gain, from `timbre`.
+    diode_gain: f32,
+    /// Equal-power crossfade gains, from `timbre`.
+    fade_m: f32,
+    fade_c: f32,
+    /// Which two algorithms are being blended, and how far between them.
+    idx: usize,
+    frac: f32,
+
     sat_carrier: Adaa1,
     sat_modulator: Adaa1,
     folder: Adaa1,
@@ -278,18 +293,45 @@ impl Shaper {
     /// bound that keeps a product of two signals inside Nyquist.
     pub fn new(sample_rate: f32) -> Self {
         let mod_lp = OnePoleLp::new(cutoff_coeff(sample_rate * 0.25, sample_rate));
-        Self {
+        let mut s = Self {
             bypass: false,
             algorithm: 0.0,
             timbre: 0.5,
             drive_gain: 1.0,
+            fold_depth: 0.0,
+            diode_gain: 0.0,
+            fade_m: 0.0,
+            fade_c: 0.0,
+            idx: 0,
+            frac: 0.0,
             sat_carrier: Adaa1::default(),
             sat_modulator: Adaa1::default(),
             folder: Adaa1::default(),
             diode_sum: Adaa1::default(),
             diode_diff: Adaa1::default(),
             mod_lp,
-        }
+        };
+        s.derive();
+        s
+    }
+
+    /// Recompute everything the audio path reads that only changes when a
+    /// parameter does.
+    ///
+    /// Called from [`Self::new`] and [`Self::set_parameters`] rather than
+    /// from either audio entry point, so the two can never disagree about what
+    /// a given `(algorithm, timbre, drive)` means, and so a caller that sets
+    /// parameters once per block does not pay for the table lookups again per
+    /// sample.
+    fn derive(&mut self) {
+        let timbre = self.timbre;
+        self.fold_depth = 1.0 + timbre * MAX_FOLD_DEPTH;
+        // Upstream's `4 + parameter * 24`.
+        self.diode_gain = 4.0 + timbre * 24.0;
+        self.fade_m = fast::sin_turns(0.25 * timbre);
+        self.fade_c = fast::sin_turns(0.25 + 0.25 * timbre);
+        self.idx = self.algorithm as usize;
+        self.frac = self.algorithm - self.idx as f32;
     }
 
     /// Bypass detent, matching `warps::Modulator::set_bypass`: the carrier
@@ -335,6 +377,7 @@ impl Shaper {
         self.timbre = timbre.clamp(0.0, 1.0);
         let d = ((drive.clamp(0.0, 1.0) - 0.5) * 2.0).clamp(0.0, 1.0);
         self.drive_gain = 1.0 + d * (MAX_DRIVE_GAIN - 1.0);
+        self.derive();
     }
 
     /// Clear every filter and ADAA state. The strip calls this when a voice
@@ -346,6 +389,76 @@ impl Shaper {
         self.diode_sum.reset();
         self.diode_diff.reset();
         self.mod_lp.reset();
+    }
+
+    /// One sample of the stage: the shaped carrier and the aux tap.
+    ///
+    /// The single body both entry points run, so the block path and the
+    /// per-sample one cannot drift apart.
+    #[inline(always)]
+    fn shape(&mut self, carrier: f32, modulator: f32) -> (f32, f32) {
+        let gain = self.drive_gain;
+        // Both inputs through their own ADAA saturator, which is where the
+        // drive character comes from and what feeds the aux tap.
+        let c = self.sat_carrier.tick(carrier * gain, clip3, clip3_int);
+        let m = self.sat_modulator.tick(modulator * gain, clip3, clip3_int);
+
+        let aux = (c + m) * 0.5;
+
+        // 0: crossfade. Linear in the signals, so it generates nothing
+        //    to alias and needs no antialiasing treatment at all.
+        let xfade = c * self.fade_c + m * self.fade_m;
+
+        // 1: fold. The violent one, and the reason ADAA is here.
+        //
+        // Trimmed to the saturator's own ceiling. `fold` is a sine, so it
+        // leaves full scale whatever goes in, while `clip3` tops out at
+        // 2/3 — without this the fold position is ~3.5 dB louder than the
+        // crossfade either side of it and the algorithm knob is a volume
+        // control. Measured against Warps at `SHAPE.DRV` 0.9 and
+        // `SHAPE.MIX` 1.0, the untrimmed version clipped at full scale
+        // where Warps peaked at 0.21.
+        let folded = self.folder.tick(c * self.fold_depth, fold, fold_int) * (2.0 / 3.0);
+
+        // 2: analog ring. Warps' diode model, through ADAA on both
+        //    halves. The gain into the diodes is what `timbre` drives here,
+        //    as it does upstream, and `soft_clip` catches the top the way
+        //    Warps' `SoftLimit` does — the same Padé tanh, division-free.
+        let c2 = c * 2.0;
+        let d = self.diode_sum.tick(m + c2, diode, diode_int)
+            + self.diode_diff.tick(m - c2, diode, diode_int);
+        let analog_ring = fast::soft_clip(d * self.diode_gain) * (2.0 / 3.0);
+
+        // 3: digital ring. Band-limited modulator rather than
+        //    oversampling. 1.5 for the level-matching reason above: two
+        //    signals each bounded by 2/3 multiply to 4/9, and 1.5 puts that
+        //    back on 2/3.
+        let m_bl = self.mod_lp.tick(m);
+        let ring = c * m_bl * 1.5;
+
+        let algos = [xfade, folded, analog_ring, ring];
+        let a = algos[self.idx];
+        let b = algos[(self.idx + 1).min(ALGORITHM_COUNT - 1)];
+        (a + (b - a) * self.frac, aux)
+    }
+
+    /// Shape one sample: `carrier` against `modulator`.
+    ///
+    /// The per-sample counterpart of [`Self::process_dual`], for a caller
+    /// whose signal path is per-sample and cannot hand the stage a block — a
+    /// voice that ticks once per sample alongside a sample-accurate sequencer,
+    /// for instance. It runs the same body, so the two agree bit for bit.
+    ///
+    /// What it does not do is produce the aux tap: a per-sample caller has
+    /// nowhere to put one, and a caller that needs it has a block to hand over
+    /// anyway. Bypass returns `carrier` untouched, exactly as `process_dual`
+    /// leaves it.
+    #[inline]
+    pub fn tick(&mut self, carrier: f32, modulator: f32) -> f32 {
+        if self.bypass {
+            return carrier;
+        }
+        self.shape(carrier, modulator).0
     }
 
     /// Shape `carrier` in place against `modulator`, writing the auxiliary
@@ -364,72 +477,10 @@ impl Shaper {
             return;
         }
 
-        let gain = self.drive_gain;
-        let timbre = self.timbre;
-        let fold_depth = 1.0 + timbre * MAX_FOLD_DEPTH;
-        // Upstream's `4 + parameter * 24`.
-        let diode_gain = 4.0 + timbre * 24.0;
-
-        // Equal-power crossfade gains, control rate.
-        //
-        // Linear would be cheaper still and is wrong twice over. It dips ~3 dB
-        // in the middle for two uncorrelated signals, which is audible as a
-        // hole as the knob sweeps; and at `timbre = 0.5` it collapses to
-        // `(c + m) / 2`, which is bit-for-bit the aux tap — making `SHAPE.OUT`
-        // inert at the shipped default. Warps uses `lut_xfade_in`/`out` for
-        // the same reason. `timbre` is per-chunk, so the two lookups cost
-        // nothing per sample.
-        let fade_m = fast::sin_turns(0.25 * timbre);
-        let fade_c = fast::sin_turns(0.25 + 0.25 * timbre);
-
-        let idx = self.algorithm as usize;
-        let frac = self.algorithm - idx as f32;
-
         for i in 0..n {
-            // Both inputs through their own ADAA saturator, which is where
-            // the drive character comes from and what feeds the aux tap.
-            let c = self.sat_carrier.tick(carrier[i] * gain, clip3, clip3_int);
-            let m = self
-                .sat_modulator
-                .tick(modulator[i] * gain, clip3, clip3_int);
-
-            aux_out[i] = (c + m) * 0.5;
-
-            // 0: crossfade. Linear in the signals, so it generates nothing
-            //    to alias and needs no antialiasing treatment at all.
-            let xfade = c * fade_c + m * fade_m;
-
-            // 1: fold. The violent one, and the reason ADAA is here.
-            //
-            // Trimmed to the saturator's own ceiling. `fold` is a sine, so it
-            // leaves full scale whatever goes in, while `clip3` tops out at
-            // 2/3 — without this the fold position is ~3.5 dB louder than the
-            // crossfade either side of it and the algorithm knob is a volume
-            // control. Measured against Warps at `SHAPE.DRV` 0.9 and
-            // `SHAPE.MIX` 1.0, the untrimmed version clipped at full scale
-            // where Warps peaked at 0.21.
-            let folded = self.folder.tick(c * fold_depth, fold, fold_int) * (2.0 / 3.0);
-
-            // 2: analog ring. Warps' diode model, through ADAA on both
-            // halves. The gain into the diodes is what `timbre` drives here,
-            // as it does upstream, and `soft_clip` catches the top the way
-            // Warps' `SoftLimit` does — the same Padé tanh, division-free.
-            let c2 = c * 2.0;
-            let d = self.diode_sum.tick(m + c2, diode, diode_int)
-                + self.diode_diff.tick(m - c2, diode, diode_int);
-            let analog_ring = fast::soft_clip(d * diode_gain) * (2.0 / 3.0);
-
-            // 3: digital ring. Band-limited modulator rather than
-            // oversampling. 1.5 for the level-matching reason above: two
-            // signals each bounded by 2/3 multiply to 4/9, and 1.5 puts that
-            // back on 2/3.
-            let m_bl = self.mod_lp.tick(m);
-            let ring = c * m_bl * 1.5;
-
-            let algos = [xfade, folded, analog_ring, ring];
-            let a = algos[idx];
-            let b = algos[(idx + 1).min(ALGORITHM_COUNT - 1)];
-            carrier[i] = a + (b - a) * frac;
+            let (shaped, aux) = self.shape(carrier[i], modulator[i]);
+            carrier[i] = shaped;
+            aux_out[i] = aux;
         }
     }
 }
@@ -677,5 +728,68 @@ mod tests {
             rms(&a),
             rms(&b)
         );
+    }
+
+    /// `tick` and `process_dual` have to be the same stage. They share a body,
+    /// but the ADAA states are per instance, so "same body" only means "same
+    /// sound" if both entry points advance them in the same order — which is
+    /// what a caller that ticks per sample and one that hands over a block
+    /// both depend on.
+    #[test]
+    fn tick_matches_process_dual_sample_for_sample() {
+        let mut block = Shaper::new(48_000.0);
+        let mut single = Shaper::new(48_000.0);
+        block.set_parameters(0.6, 0.7, 0.9);
+        single.set_parameters(0.6, 0.7, 0.9);
+
+        let mut carrier = [0.0f32; 64];
+        let mut modulator = [0.0f32; 64];
+        for k in 0..64 {
+            carrier[k] = 0.8 * fast::sin_turns(k as f32 * 5.0 / 64.0);
+            modulator[k] = 0.6 * fast::sin_turns(k as f32 * 3.0 / 64.0);
+        }
+
+        let mut expected = carrier;
+        let mut aux = [0.0f32; 64];
+        block.process_dual(&mut expected, &modulator, &mut aux);
+
+        for k in 0..64 {
+            assert_eq!(
+                single.tick(carrier[k], modulator[k]),
+                expected[k],
+                "sample {k} differs between the block and per-sample paths"
+            );
+        }
+    }
+
+    /// Bypass is bit-transparent on the per-sample path too, and it must not
+    /// advance the ADAA states while it is on — otherwise releasing it
+    /// differences the first engaged sample against a stale one, which is the
+    /// 30 dB step `set_bypass`'s reset exists to prevent.
+    #[test]
+    fn tick_is_transparent_in_bypass() {
+        let mut s = Shaper::new(48_000.0);
+        s.set_parameters(0.5, 1.0, 1.0);
+        s.set_bypass(true);
+        for k in 0..64 {
+            let c = 0.9 * fast::sin_turns(k as f32 / 64.0);
+            assert_eq!(s.tick(c, 0.3), c, "bypass shaped sample {k}");
+        }
+    }
+
+    /// A caller that ticks per sample pays for the derived crossfade gains
+    /// once, at `set_parameters`, not once per sample. This is the guard on
+    /// that: if the gains ever move back into the audio path, this fails and
+    /// says why it matters.
+    #[test]
+    fn the_derived_gains_are_computed_at_control_rate() {
+        let mut s = Shaper::new(48_000.0);
+        s.set_parameters(0.0, 1.0, 1.0);
+        // At timbre 1.0 the crossfade is pure modulator: `fade_c` is
+        // `sin_turns(0.5)` and `fade_m` is `sin_turns(0.25)`.
+        assert_eq!(s.fade_c, fast::sin_turns(0.5));
+        assert_eq!(s.fade_m, fast::sin_turns(0.25));
+        assert_eq!(s.fold_depth, 1.0 + MAX_FOLD_DEPTH);
+        assert_eq!(s.diode_gain, 28.0);
     }
 }

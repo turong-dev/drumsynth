@@ -203,8 +203,11 @@ Worth knowing before tuning anything, because none of it is reachable:
 
 `core::dsp::shaper::Shaper` covers the same interface — `set_bypass`,
 `set_parameters(algorithm, timbre, drive)`, `process_dual` — using first-order
-antiderivative antialiasing in place of oversampling. **48 bytes against
-Warps' 4,112**, and roughly an order of magnitude cheaper.
+antiderivative antialiasing in place of oversampling. **96 bytes on the host**
+(`size_of`, against Warps' 4,112 on target), and roughly an order of magnitude
+cheaper. It was 68 until the per-sample `tick` entry point moved the derived
+control-rate gains — fold depth, diode gain, the two crossfade gains and the
+blend position — out of the audio path and into `set_parameters`.
 
 Measured side by side in one render (`cargo run -p render -- shaper`), the
 shipped kit at default macros: Warps and ADAA both land at **-22.7 dBFS**, and
