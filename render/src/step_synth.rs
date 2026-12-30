@@ -306,4 +306,51 @@ mod tests {
             "a running sequence rendered silence"
         );
     }
+
+    /// The demo render, pinned — the step-synth device's bit-identity gate.
+    ///
+    /// The same tripwire the drum and mi-drum devices have, and for the same
+    /// reason: rendered WAVs are gitignored, so a committed digest is how a
+    /// baseline gets into the repo. It covers all four passes, which is what
+    /// makes it worth pinning now rather than after the effects land — the
+    /// sequencer's sample-accurate triggers are in it.
+    ///
+    /// The engine has no RNG seeded from outside: the voice's noise is a
+    /// xorshift with a fixed seed, so unlike mi-drum there is no shared
+    /// generator for two renders to interleave and the digest should be stable
+    /// across processes. Check that before trusting a re-pin, because a digest
+    /// that drifts between runs is a digest that gates nothing:
+    ///
+    /// ```text
+    /// for i in $(seq 1 20); do
+    ///   cargo test -q -p render step_synth 2>&1 | grep -oE "got 0x[0-9a-f]+"
+    /// done | sort | uniq -c
+    /// ```
+    ///
+    /// If a change is intentional, re-pin the constant; do not silently move
+    /// it. Reproduce the audio with `cargo run -p render -- step-synth`.
+    ///
+    /// Verified identical across 20 separate processes before pinning.
+    const DEMO_DIGEST: u64 = 0x1cbe_5848_2d29_bf25;
+
+    #[test]
+    fn demo_render_is_unchanged() {
+        let (samples, _) = render_demo(&[]);
+
+        // The gate has to exercise the instrument, or it would happily pin
+        // silence.
+        let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.01, "demo render is near-silent: peak={peak}");
+        assert!(
+            samples.iter().all(|s| s.is_finite()),
+            "demo render contains non-finite samples"
+        );
+
+        let actual = crate::digest(&samples);
+        assert_eq!(
+            actual, DEMO_DIGEST,
+            "step-synth demo render moved: expected {DEMO_DIGEST:#018x}, got {actual:#018x}. \
+             If the change is intentional, re-pin the constant; if not, a render path regressed."
+        );
+    }
 }

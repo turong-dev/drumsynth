@@ -88,6 +88,11 @@ host and fail in `bsp::rt`.
 - `mi-drum`: `mi_drum_baseline_is_unchanged` in `render` tests a committed
   FNV-1a digest. If a change is intentional, re-pin the digest and commit the
   new value; do not silently move it.
+- `step-synth`: `step_synth::tests::demo_render_is_unchanged` in `render` pins
+  an FNV-1a digest of the four-pass demo, sequencer included. Same rule: re-pin
+  deliberately, never silently. The engine has no outside-seeded RNG, so the
+  digest is stable across processes — check that with the 20-run loop in the
+  test's doc comment before trusting a re-pin.
 
 ## Adding a machine (drum device)
 
