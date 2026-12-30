@@ -575,6 +575,41 @@ sounding, and a disabled step in the middle of a long gate should not shorten
 it. A rewind is the exception and releases: the gate belongs to a step the
 playhead is no longer on.
 
+### The two-input shaper is a voice stage
+
+`core::dsp::shaper::Shaper` is a *two-input* stage: it shapes a carrier against
+a modulator, and with a silent modulator both of its ring algorithms output
+nothing at all. That makes it a poor master effect — a master bus has no second
+signal to offer, and a selector pointing at silence is a footgun — and a natural
+voice stage, where the two inputs are the two oscillators.
+
+So on step-synth the stage sits at oscillator level, before the mix, the filter
+and the VCA. Three consequences follow, all of them the point:
+
+- The modulator is one of the voice's own oscillators, taken after its level
+  knob and scaled by the filter envelope. `OSC2.LVL` therefore sets both how
+  much OSC2 is in the mix and how hard it modulates, and the modulation follows
+  the note instead of running through its tail. `SHAPE.SRC` picks the
+  direction; there is no "off" position because `SHAPE.MIX` at zero already is
+  one, and bypass is bit-transparent.
+- The shaper's harmonics are filtered by the resonant lowpass and enveloped by
+  the VCA, so the filter envelope sweeps them. That is the DFAM-shaped result,
+  and it is why `DRIVE` — the same row at the same address — now feeds the
+  shaper's input gain instead of a `soft_clip` after the filter. The clip stays
+  as a limiter at unity, because a resonant filter rings past unity whatever
+  went into it.
+- The master bus gets a **one-input** stage instead: saturation, folding and
+  bitcrushing, none of which needs a second signal. The four `WARP.*` rows are
+  repurposed for it rather than deleted, because their `(group, index)`
+  addresses are wire ABI; they have never done anything, so nothing audible
+  depends on what they meant.
+
+`Shaper` gained a per-sample `tick` for this. A voice that ticks once per
+sample alongside a sample-accurate sequencer cannot hand a stage a block, and
+the derived control-rate gains moved into `set_parameters` so the per-sample
+path does not recompute them — which is what keeps the block path bit-identical
+for mi-drum.
+
 ## Output routing
 
 - `MasterOnly` — stereo master bus, existing behavior, bit-identical host
@@ -597,6 +632,7 @@ playhead is no longer on.
 | Send FX | delay + reverb + Clouds; bench-gated; always advanced per block |
 | Sequencer | external (MIDI-driven) on the drum devices; internal to step-synth, which owns its steps, clock and effects in one device-wide parameter table |
 | step-synth timing | internal clock is sample-accurate with a one-step lookahead window; an external clock is block-accurate and has no lookahead |
+| step-synth shaper | the two-input `core::dsp::shaper` is a voice stage at oscillator level; the master bus gets a one-input stage instead |
 | Note-off | routed end to end; `Slot::release` is a no-op for one-shots |
 | Sin table | mandatory, `fast::sin_turns` |
 | Sample-accurate triggers | built via `TimedQueue` + `schedule_midi` |

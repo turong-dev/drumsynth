@@ -42,7 +42,7 @@
 //! sound rather than a correction.
 
 use device_core::dsp::{
-    fast, AhdEnv, HoldMode, Lfo, LfoMode, LfoWave, ModDest, Noise, Svf, SvfMode,
+    fast, AhdEnv, HoldMode, Lfo, LfoMode, LfoWave, ModDest, Noise, Shaper, Svf, SvfMode,
 };
 use device_core::{BLOCK, INV_SAMPLE_RATE, SAMPLE_RATE};
 
@@ -50,8 +50,8 @@ use crate::params::{
     NUM_PARAMS, P_CUTOFF, P_DETUNE, P_DRIVE, P_ENV_AMT, P_FLT_ATT, P_FLT_DEC, P_FM_AMT,
     P_GATE_MODE, P_LFO1_DEP, P_LFO1_DST, P_LFO1_MODE, P_LFO1_RATE, P_LFO2_DEP, P_LFO2_DST,
     P_LFO2_MODE, P_LFO2_RATE, P_NOISE_LVL, P_OSC1_FRQ, P_OSC1_LVL, P_OSC1_WAV, P_OSC2_FRQ,
-    P_OSC2_LVL, P_OSC2_WAV, P_PITCH_ENV, P_RESO, P_SLP_DEP, P_SLP_DST, P_SLP_RATE, P_VCA_ATT,
-    P_VCA_DEC,
+    P_OSC2_LVL, P_OSC2_WAV, P_PITCH_ENV, P_RESO, P_SHAPE_ALG, P_SHAPE_MIX, P_SHAPE_SRC,
+    P_SHAPE_TIM, P_SLP_DEP, P_SLP_DST, P_SLP_RATE, P_VCA_ATT, P_VCA_DEC,
 };
 
 /// Watchdog on a gated hold, in seconds.
@@ -294,6 +294,35 @@ impl Dest {
     }
 }
 
+/// Which oscillator the shaper takes as its carrier, and which modulates it.
+///
+/// Direction only, deliberately: the stage sits at oscillator level, so the two
+/// things it can be handed are the two oscillators. There is no third option
+/// for "off" because `SHAPE.MIX` at zero already is one, and a position that
+/// silently produces no modulation is the trap this stage has — with a zero
+/// modulator both ring algorithms output nothing at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShapeSrc {
+    /// OSC1 is the carrier; OSC2 modulates it.
+    Osc1ByOsc2,
+    /// OSC2 is the carrier; OSC1 modulates it.
+    Osc2ByOsc1,
+}
+
+impl ShapeSrc {
+    /// Number of sources a parameter selects between.
+    pub const COUNT: usize = 2;
+
+    /// Quantise a `0..1` parameter onto a source.
+    pub fn from_param(v: f32) -> Self {
+        if v > 0.5 {
+            Self::Osc2ByOsc1
+        } else {
+            Self::Osc1ByOsc2
+        }
+    }
+}
+
 /// A falling segment: one cycle is an exponential fall from 1 towards zero.
 ///
 /// The third modulation source, and the one that makes rhythmic patches: it
@@ -369,7 +398,11 @@ pub struct Voice {
     pitch_env_semis: f32,
     cutoff_hz: f32,
     env_amt_oct: f32,
-    drive_gain: f32,
+    /// The oscillator-level shaper, how much of it replaces the raw carrier,
+    /// and which oscillator it takes as the carrier.
+    shaper: Shaper,
+    shape_mix: f32,
+    shape_src: ShapeSrc,
     lvl1: f32,
     lvl2: f32,
     lvl3: f32,
@@ -412,9 +445,12 @@ impl Default for Voice {
 impl Voice {
     /// A silent voice with every coefficient at its neutral value.
     ///
-    /// `const`, like every other DSP object in the suite, so an engine can be
-    /// built in a static initialiser on target.
-    pub const fn new() -> Self {
+    /// Not `const`, unlike every other DSP object in the suite: the shaper's
+    /// modulator band-limit is a setup-time `expf`, so building one needs a
+    /// run. A `const` constructor would mean precomputing that coefficient,
+    /// which is a decision about how the engine is placed on target rather
+    /// than about this voice — see the FX construction question in `DESIGN.md`.
+    pub fn new() -> Self {
         Self {
             osc1_hz: 110.0,
             osc2_hz: 110.0,
@@ -423,7 +459,9 @@ impl Voice {
             pitch_env_semis: 0.0,
             cutoff_hz: 1000.0,
             env_amt_oct: 0.0,
-            drive_gain: 1.0,
+            shaper: Shaper::new(SAMPLE_RATE),
+            shape_mix: 0.0,
+            shape_src: ShapeSrc::Osc1ByOsc2,
             lvl1: 0.0,
             lvl2: 0.0,
             lvl3: 0.0,
@@ -469,7 +507,22 @@ impl Voice {
         self.filter
             .recalc(self.cutoff_hz, reso_q(p[P_RESO]), SAMPLE_RATE);
 
-        self.drive_gain = 1.0 + 7.0 * p[P_DRIVE].clamp(0.0, 1.0);
+        // The shaper. `DRIVE` is its input gain, folded in from the
+        // post-filter saturator this stage replaced: `set_parameters` wants
+        // `0.50..1.00` and turns that into `1 + 7·m`, which is the gain the
+        // old saturator had for the same knob.
+        let shape_mix = p[P_SHAPE_MIX].clamp(0.0, 1.0);
+        self.shape_mix = shape_mix;
+        self.shape_src = ShapeSrc::from_param(p[P_SHAPE_SRC]);
+        self.shaper.set_parameters(
+            p[P_SHAPE_ALG].clamp(0.0, 1.0),
+            p[P_SHAPE_TIM].clamp(0.0, 1.0),
+            0.50 + 0.50 * p[P_DRIVE].clamp(0.0, 1.0),
+        );
+        // A mix of zero is a real bypass, not a crossfade against silence: it
+        // is bit-transparent on the carrier, costs nothing, and clears the
+        // ADAA states on the edge so releasing it cannot step.
+        self.shaper.set_bypass(shape_mix <= 0.0);
 
         self.lvl1 = p[P_OSC1_LVL].clamp(0.0, 1.0);
         self.lvl2 = p[P_OSC2_LVL].clamp(0.0, 1.0);
@@ -554,6 +607,7 @@ impl Voice {
         self.flt_env.reset();
         self.vca_env.reset();
         self.filter.reset();
+        self.shaper.reset();
         self.osc1.reset_phase();
         self.osc2.reset_phase();
     }
@@ -626,7 +680,19 @@ impl Voice {
         let o1 = self.osc1.tick_with_bias(self.fm_turns * self.mod_fm * o2);
         let n = self.noise.tick();
 
-        let mix = o1 * self.lvl1 + o2 * self.lvl2 + n * self.lvl3;
+        // The shaper, at oscillator level. Both inputs are taken after their
+        // own level knob, so `OSC2.LVL` sets how much OSC2 is in the mix *and*
+        // how hard it modulates — and the modulator is scaled by the filter
+        // envelope, so the modulation follows the note instead of running
+        // through its tail. `other` is the oscillator the shaper is not
+        // shaping, which still reaches the mix at its own level.
+        let (c_raw, m_raw, c_lvl, m_lvl, other) = match self.shape_src {
+            ShapeSrc::Osc1ByOsc2 => (o1, o2, self.lvl1, self.lvl2, o2 * self.lvl2),
+            ShapeSrc::Osc2ByOsc1 => (o2, o1, self.lvl2, self.lvl1, o1 * self.lvl1),
+        };
+        let carrier = c_raw * c_lvl;
+        let shaped = self.shaper.tick(carrier, m_raw * m_lvl * env_f);
+        let mix = carrier + self.shape_mix * (shaped - carrier) + other + n * self.lvl3;
 
         // Cutoff is exponential in the modulation, which is what keeps a
         // filter sweep sounding even across its range.
@@ -635,7 +701,10 @@ impl Voice {
         self.filter.set_cutoff(cutoff, SAMPLE_RATE);
         let filtered = self.filter.tick(mix);
 
-        fast::soft_clip(filtered * self.drive_gain) * env_a * self.mod_amp
+        // The clip after the filter is a limiter now, not the drive stage it
+        // was: `DRIVE` belongs to the shaper, and a resonant filter can ring
+        // well past unity whatever went into it.
+        fast::soft_clip(filtered) * env_a * self.mod_amp
     }
 
     /// The pitch offset of the last trigger, in semitones.
@@ -668,6 +737,7 @@ fn accumulate(dest: Dest, v: f32, cut: &mut f32, pitch: &mut f32, amp: &mut f32,
 mod tests {
     use super::*;
     use crate::params::default_params;
+    use std::vec::Vec;
 
     /// A voice with the factory patch, plus whatever a test overrides.
     fn voice_with(overrides: &[(usize, f32)]) -> Voice {
@@ -907,5 +977,128 @@ mod tests {
         assert_eq!(Wave::from_param(1.0 / 3.0), Wave::Triangle);
         assert_eq!(Wave::from_param(2.0 / 3.0), Wave::Saw);
         assert_eq!(Wave::from_param(1.0), Wave::Square);
+    }
+
+    /// Render `seconds` of a voice after one trigger, returning every sample.
+    ///
+    /// The peak-and-energy [`render`] is enough for most of these, but a test
+    /// that asks whether two patches differ needs the samples themselves.
+    fn samples(v: &mut Voice, seconds: f32) -> Vec<f32> {
+        let n = (seconds * SAMPLE_RATE) as usize;
+        let mut out = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            v.tick_block();
+            for _ in 0..BLOCK {
+                if i >= n {
+                    break;
+                }
+                let s = v.tick();
+                assert!(s.is_finite(), "non-finite sample at {i}");
+                out.push(s);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn shape_src_quantises_onto_exactly_two_options() {
+        assert_eq!(ShapeSrc::from_param(0.0), ShapeSrc::Osc1ByOsc2);
+        assert_eq!(ShapeSrc::from_param(1.0), ShapeSrc::Osc2ByOsc1);
+    }
+
+    #[test]
+    fn the_shaper_is_bypassed_at_zero_mix() {
+        // `DRIVE` belongs to the shaper now, so with the stage bypassed it has
+        // to do nothing at all — which is also the check that bypass is
+        // bit-transparent rather than a crossfade against a shaped signal.
+        let mut quiet = voice_with(&[(P_SHAPE_MIX, 0.0), (P_DRIVE, 0.0)]);
+        quiet.trigger(0.0, 1.0);
+        let a = samples(&mut quiet, 0.2);
+
+        let mut loud = voice_with(&[(P_SHAPE_MIX, 0.0), (P_DRIVE, 1.0)]);
+        loud.trigger(0.0, 1.0);
+        let b = samples(&mut loud, 0.2);
+
+        assert!(
+            a.iter().any(|&s| s != 0.0),
+            "the bypassed voice made no sound"
+        );
+        assert_eq!(a, b, "drive reached the output through a bypassed shaper");
+    }
+
+    #[test]
+    fn the_shaper_changes_the_voice_when_its_mix_is_up() {
+        let mut dry = voice_with(&[(P_SHAPE_MIX, 0.0)]);
+        dry.trigger(0.0, 1.0);
+        let a = samples(&mut dry, 0.2);
+
+        let mut wet = voice_with(&[(P_SHAPE_MIX, 1.0), (P_OSC2_LVL, 0.8)]);
+        wet.trigger(0.0, 1.0);
+        let b = samples(&mut wet, 0.2);
+
+        assert_ne!(a, b, "a shaper at full mix left the voice untouched");
+    }
+
+    #[test]
+    fn the_source_selects_which_oscillator_is_the_carrier() {
+        // OSC1 silenced and OSC2 up. With OSC1 as the carrier there is nothing
+        // to shape, so the mix is OSC2 alone; with OSC2 as the carrier the
+        // shaper has something to work on. The fold position is used because it
+        // reads the carrier and nothing else.
+        let forward = [
+            (P_SHAPE_MIX, 1.0),
+            (P_SHAPE_ALG, 1.0 / 3.0),
+            (P_OSC1_LVL, 0.0),
+            (P_OSC2_LVL, 0.8),
+        ];
+        let mut a = voice_with(&forward);
+        a.trigger(0.0, 1.0);
+        let a = samples(&mut a, 0.2);
+
+        let mut reversed_patch = forward.to_vec();
+        reversed_patch.push((P_SHAPE_SRC, 1.0));
+        let mut b = voice_with(&reversed_patch);
+        b.trigger(0.0, 1.0);
+        let b = samples(&mut b, 0.2);
+
+        assert!(
+            a.iter().any(|&s| s != 0.0),
+            "the forward case made no sound"
+        );
+        assert_ne!(a, b, "reversing the source did not change what was shaped");
+    }
+
+    #[test]
+    fn a_silent_modulator_mutes_the_ring_algorithms_but_not_the_fold() {
+        // The trap this stage has, pinned. `OSC2.LVL` at its factory zero makes
+        // the modulator silent, and both ring algorithms are then zero by
+        // construction: the analog ring reads `diode(2c) + diode(-2c)` with
+        // mirror-image ADAA states, and the digital ring reads `c · 0`. The fold
+        // reads the carrier alone and is unaffected. A patch that reaches for a
+        // ring position without a modulator should be silent, not quietly wrong.
+        let peak_at = |alg: f32| -> f32 {
+            let mut v = voice_with(&[(P_SHAPE_MIX, 1.0), (P_SHAPE_ALG, alg), (P_OSC2_LVL, 0.0)]);
+            v.trigger(0.0, 1.0);
+            let (peak, _) = render(&mut v, 0.2);
+            peak
+        };
+
+        // 1/3 is the fold, 2/3 the analog ring, 1.0 the digital ring.
+        assert!(
+            peak_at(1.0 / 3.0) > 0.0,
+            "the fold went silent without a modulator"
+        );
+        assert!(
+            peak_at(2.0 / 3.0) < 1.0e-6,
+            "the analog ring sounded without a modulator: {}",
+            peak_at(2.0 / 3.0)
+        );
+        assert!(
+            peak_at(1.0) < 1.0e-6,
+            "the digital ring sounded without a modulator: {}",
+            peak_at(1.0)
+        );
     }
 }

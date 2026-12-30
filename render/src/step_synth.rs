@@ -330,8 +330,15 @@ mod tests {
     /// If a change is intentional, re-pin the constant; do not silently move
     /// it. Reproduce the audio with `cargo run -p render -- step-synth`.
     ///
-    /// Verified identical across 20 separate processes before pinning.
-    const DEMO_DIGEST: u64 = 0x1cbe_5848_2d29_bf25;
+    /// Re-pinned when the voice's post-filter saturator became the
+    /// oscillator-level shaper's drive. `DRIVE` moved from a `soft_clip`
+    /// after the filter to the shaper's input gain, and with `SHAPE.MIX` at its
+    /// factory zero the stage is bypassed — so the factory patch lost its
+    /// drive and the clip after the filter is a limiter at unity. The shaper
+    /// itself contributes nothing until `SHAPE.MIX` is raised.
+    ///
+    /// Verified identical across 20 separate processes before each pin.
+    const DEMO_DIGEST: u64 = 0x8dc2_9595_dcc1_b069;
 
     #[test]
     fn demo_render_is_unchanged() {

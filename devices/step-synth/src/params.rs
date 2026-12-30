@@ -20,14 +20,15 @@
 //!
 //! | section | flat indices | group |
 //! |---------|--------------|-------|
-//! | synth   | `0..=30`     | `VOICE` / `FILTER` / `SHAPER` / `LFO` / `ENV` / `AMP` |
-//! | steps   | `31..=86`    | `SEQ` |
-//! | clock   | `87..=92`    | `GLOBAL` |
-//! | effects | `93..=105`   | `GLOBAL` |
+//! | synth   | `0..=34`     | `VOICE` / `FILTER` / `SHAPER` / `LFO` / `ENV` / `AMP` |
+//! | steps   | `35..=90`    | `SEQ` |
+//! | clock   | `91..=96`    | `GLOBAL` |
+//! | effects | `97..=109`   | `GLOBAL` |
 //!
 //! The synth section is ordered the way the control surface is: the three
-//! encoder rows first, then the faders. The step section is seven rows per
-//! step, eight steps, so a step's parameters are `SEQ_BASE + step * 7 + field`.
+//! encoder rows first, then the faders, then the oscillator-level shaper. The
+//! step section is seven rows per step, eight steps, so a step's parameters
+//! are `SEQ_BASE + step * 7 + field`.
 //!
 //! # Append only
 //!
@@ -48,7 +49,7 @@ use device_core::params::{mi, resv, ParamGroup, ParamId, ParamInfo, ParamKind};
 /// ceiling the shared track machinery assumes; this device keeps its own
 /// array and is not bound by it, but staying inside the same order of
 /// magnitude keeps the linear `resolve` scan cheap.
-pub const NUM_PARAMS: usize = 106;
+pub const NUM_PARAMS: usize = 110;
 
 // ---------------------------------------------------------------------------
 // Synth section — the 24 encoders, then the 8 faders
@@ -78,7 +79,11 @@ pub const P_CUTOFF: usize = 7;
 pub const P_RESO: usize = 8;
 /// Filter envelope depth, ±4 octaves at full scale.
 pub const P_ENV_AMT: usize = 9;
-/// Output drive into the saturator.
+/// Drive into the oscillator-level shaper — see [`P_SHAPE_ALG`].
+///
+/// Folded in from the post-filter saturator this stage replaced: it is the
+/// same row at the same address, driving the shaper's input gain instead of
+/// a `soft_clip` after the filter.
 pub const P_DRIVE: usize = 10;
 /// LFO 1 rate, 0.1 – 10 Hz logarithmically.
 pub const P_LFO1_RATE: usize = 11;
@@ -123,15 +128,35 @@ pub const P_SPARE: usize = 30;
 
 /// First flat index of the synth section.
 pub const SYNTH_BASE: usize = 0;
+/// Shaper algorithm, continuous across the stage's four positions.
+///
+/// The voice's shaper sits at oscillator level: [`P_SHAPE_SRC`] picks which
+/// oscillator is the carrier and which modulates it, and this picks what the
+/// stage does to the pair — crossfade, sine fold, analog ring or digital
+/// ring, blended between adjacent positions.
+pub const P_SHAPE_ALG: usize = 31;
+/// Shaper timbre — the carrier/modulator balance, the fold depth or the
+/// diode gain, depending on where [`P_SHAPE_ALG`] sits.
+pub const P_SHAPE_TIM: usize = 32;
+/// How much of the shaped carrier replaces the raw one.
+///
+/// Zero leaves the oscillators alone and bypasses the stage entirely, which
+/// is what the factory patch does: a shaper nobody asked for is a patch you
+/// cannot reason about.
+pub const P_SHAPE_MIX: usize = 33;
+/// Which oscillator the shaper takes as its carrier: OSC1 modulated by OSC2,
+/// or the reverse.
+pub const P_SHAPE_SRC: usize = 34;
+
 /// One past the last synth parameter.
-pub const SYNTH_END: usize = 31;
+pub const SYNTH_END: usize = 35;
 
 // ---------------------------------------------------------------------------
 // Step section — 8 steps x 7 fields
 // ---------------------------------------------------------------------------
 
 /// First flat index of the step section.
-pub const SEQ_BASE: usize = 31;
+pub const SEQ_BASE: usize = 35;
 /// Parameters each step carries.
 pub const STEP_STRIDE: usize = 7;
 /// Number of steps.
@@ -168,7 +193,7 @@ pub const SEQ_END: usize = SEQ_BASE + STEPS * STEP_STRIDE;
 // ---------------------------------------------------------------------------
 
 /// First flat index of the clock section.
-pub const CLOCK_BASE: usize = 87;
+pub const CLOCK_BASE: usize = 91;
 /// Tempo, when the clock source is internal.
 pub const P_TEMPO: usize = CLOCK_BASE;
 /// Swing: how far the off-beat steps are pushed late.
@@ -189,7 +214,7 @@ pub const CLOCK_END: usize = CLOCK_BASE + 6;
 // ---------------------------------------------------------------------------
 
 /// First flat index of the effects section.
-pub const FX_BASE: usize = 93;
+pub const FX_BASE: usize = 97;
 /// Waveshaper algorithm.
 pub const P_WARP_ALG: usize = FX_BASE;
 /// Waveshaper timbre.
@@ -239,6 +264,8 @@ pub const PITCH_COUNT: u8 = 73;
 pub const RATCHET_COUNT: u8 = 8;
 /// Clock divisions the sequencer rate selects between.
 pub const RATE_COUNT: u8 = 8;
+/// Shaper source options: OSC1 modulated by OSC2, or OSC2 by OSC1.
+pub const SRC_COUNT: u8 = 2;
 
 // ---------------------------------------------------------------------------
 // The table
@@ -300,6 +327,17 @@ const fn build() -> [ParamInfo; NUM_PARAMS] {
     t[P_VCA_ATT] = mi("VCA.ATT", "VAT", 0.0, ParamGroup::Amp);
     t[P_VCA_DEC] = mi("VCA.DEC", "VDC", 0.4, ParamGroup::Amp);
     // P_SPARE stays `resv()`: on the panel, not in the address space.
+
+    // --- synth: the oscillator-level shaper -----------------------------
+    //
+    // Appended after `DRIVE`, which is the group's first row and has to stay
+    // there: a row inserted earlier in its own group shifts every later
+    // member, and `DRIVE` is the one this change would have moved.
+    t[P_SHAPE_ALG] = mi("SHAPE.ALG", "SAL", 0.0, ParamGroup::Shaper);
+    t[P_SHAPE_TIM] = mi("SHAPE.TIM", "STM", 0.5, ParamGroup::Shaper);
+    t[P_SHAPE_MIX] = mi("SHAPE.MIX", "SMX", 0.0, ParamGroup::Shaper);
+    t[P_SHAPE_SRC] = mi("SHAPE.SRC", "SSRC", 0.0, ParamGroup::Shaper)
+        .with_kind(ParamKind::Discrete { count: SRC_COUNT });
 
     // --- steps ------------------------------------------------------------
     let mut step = 0;
@@ -507,6 +545,22 @@ mod tests {
                 "{flat} ({}) does not default to centre",
                 info.name
             );
+        }
+    }
+
+    #[test]
+    fn the_shaper_rows_are_appended_after_drive() {
+        // The guard for this change specifically. `DRIVE` is the SHAPER
+        // group's first row and has to stay there; the four shaper rows are
+        // appended after it. Inserting one earlier in the group would shift
+        // `DRIVE` — and `DRIVE` is a row a control surface already has mapped.
+        assert_eq!(address_of(P_DRIVE).unwrap().index, 0);
+        assert_eq!(address_of(P_SHAPE_ALG).unwrap().index, 1);
+        assert_eq!(address_of(P_SHAPE_TIM).unwrap().index, 2);
+        assert_eq!(address_of(P_SHAPE_MIX).unwrap().index, 3);
+        assert_eq!(address_of(P_SHAPE_SRC).unwrap().index, 4);
+        for flat in [P_SHAPE_ALG, P_SHAPE_TIM, P_SHAPE_MIX, P_SHAPE_SRC] {
+            assert_eq!(PARAMS[flat].group, ParamGroup::Shaper);
         }
     }
 

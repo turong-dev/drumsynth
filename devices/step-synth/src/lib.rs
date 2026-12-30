@@ -64,7 +64,7 @@ pub use device_core::{BLOCK, DENORMAL_FLOOR, INV_SAMPLE_RATE, SAMPLE_RATE};
 
 pub use params::{address_of, default_params, NUM_PARAMS, PARAMS};
 pub use seq::Sequencer;
-pub use voice::{Dest, Osc, Slope, Voice, Wave};
+pub use voice::{Dest, Osc, ShapeSrc, Slope, Voice, Wave};
 
 use device_core::params::resolve;
 use params::{P_MASTER, P_RESET};
